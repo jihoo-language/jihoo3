@@ -13,10 +13,6 @@ into tables. `std.arena` makes this style safe and short:
 
 ## Arenas and ids
 
-[Closed monotone arena worlds](worlds.md) provide activation-local IDs
-and bounds-check-free arena lookup. `std.arena` provides ordinary owners
-and IDs that can cross function boundaries.
-
 ```jihoo
 import std.arena
 
@@ -40,6 +36,12 @@ bare `i64` would let it through. An arena never removes values, so an id
 stays valid in the arena that made it. `ids()` iterates over every id in
 order, `as_slice()` gives the values, and `Id(T).from_index(i)` and
 `to_index()` convert to and from positions.
+
+Two arenas of the same element type share the same ID type. Keep IDs
+with the arena that issued them. If you pass an ID to a second arena,
+indexing checks the position against the second arena's length. A valid
+position can refer to an unrelated value there. An out-of-range position
+stops the program.
 
 ## Pools and handles
 

@@ -401,7 +401,6 @@ impl Unit {
         self.type_offsets.insert(ty, self.section.bytes.len())
         match kind {
             Bool => self.base_type(name.as_str(), size, 2)
-            WorldId(_) => self.base_type(name.as_str(), size, 7)
             Int(i) => self.base_type(
                 name.as_str(),
                 size,
@@ -455,10 +454,9 @@ impl Unit {
                 }
                 self.code(0)
             }
-            Tuple(_) | Lambda(_, _, _) | WorldArena(_, _, _) | Never | Type => {
-                let fields = match ts.kind(ty) { WorldArena(_, _, storage) => storage, _ => ty }
+            Tuple(_) | Lambda(_, _, _) | Never | Type => {
                 self.record(name.as_str(), size)
-                self.fields(&ts, Vec(String).new(), fields)
+                self.fields(&ts, Vec(String).new(), ty)
                 self.code(0)
             }
         }

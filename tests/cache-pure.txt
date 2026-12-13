@@ -18,6 +18,7 @@ examples/unsafe.jh
 lib/std/sha256.jh
 tests/run/arena.jh
 tests/run/arena_freestanding.jh
+tests/run/arena_index_bounds.jh
 tests/run/arena_stale_handle.jh
 tests/run/array_slices.jh
 tests/run/basics.jh

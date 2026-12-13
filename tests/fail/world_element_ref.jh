@@ -1,6 +1,0 @@
-// error: type is not admitted
-
-fn main() {
-    world W (items: ref i64) {
-    }
-}

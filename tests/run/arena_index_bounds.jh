@@ -1,0 +1,10 @@
+// An Id carries the element type. Check its position in the receiving arena.
+// exit: 134
+import std.arena
+
+fn main() {
+    var source = arena.Arena(i64).new()
+    let id = source.add(42)
+    let empty = arena.Arena(i64).new()
+    println(empty[id])
+}

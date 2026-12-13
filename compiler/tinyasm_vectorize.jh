@@ -18,7 +18,7 @@ fn touches(p: mir.Place, locals: Set(u32)) -> bool {
     if locals.contains(p.local) { return true }
     for pr in p.proj {
         match pr {
-            Index(l) | WorldElem(l) => if locals.contains(l) { return true }
+            Index(l) => if locals.contains(l) { return true }
             _ => {}
         }
     }

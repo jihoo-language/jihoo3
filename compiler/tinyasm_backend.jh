@@ -1069,7 +1069,6 @@ impl Code {
         match self.types.kind(ty) {
             Bool => 1
             Float(bits) => (bits / 8) as u8
-            WorldId(_) => 4
             Int(i) => if i.bits <= 64 { (i.bits / 8) as u8 } else { 0 }
             Ptr(_) | FnPtr(_) | Ref(_) | RefMut(_) => 8
             _ => 0
@@ -1274,13 +1273,6 @@ impl Code {
                     let e: u32 = elem
                     addr = self.index_memory(body, f, addr, i, e)
                     ty = e
-                }
-                WorldBuffer => ty = self.types.world_storage(ty)
-                WorldElem(i) => {
-                    let elem = self.types.world_element(ty)
-                    addr = self.read_pointer(addr)
-                    addr = self.index_memory(body, f, addr, i, elem)
-                    ty = elem
                 }
             }
         }
@@ -2769,7 +2761,6 @@ impl Code {
                 self.put(Instruction.Call(Operand.Mem(base(ADDRESS, 0))))
             }
             Lambda(_, env, _) => self.drop_field(env, 0)
-            WorldArena(_, _, storage) => self.drop_field(storage, 0)
             Array(elem, n) => {
                 if n > 0 && self.types.needs_drop(elem) {
                     let stride = self.types.layout(elem).size

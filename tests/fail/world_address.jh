@@ -1,7 +1,0 @@
-// error: raw addresses
-
-fn main() {
-    world W (items: i64) {
-        let raw = &items
-    }
-}

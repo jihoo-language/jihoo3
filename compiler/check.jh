@@ -584,8 +584,6 @@ fn root_is_raw(t: Types, body: Body, p: Place) -> bool {
                     }
                 }
             }
-            WorldElem(_) => ty = t.world_element(ty)
-            WorldBuffer => ty = t.world_storage(ty)
             Index(_) => match t.kind(ty) {
                 Array(e, _) => ty = e
                 _ => {}
@@ -652,7 +650,7 @@ fn place_uses(p: Place, inout live: Bits) {
     set(&live, p.local as i64)
     for x in p.proj {
         match x {
-            Index(l) | WorldElem(l) => set(&live, l as i64)
+            Index(l) => set(&live, l as i64)
             _ => {}
         }
     }
@@ -745,8 +743,6 @@ fn place_is_view(t: Types, body: Body, p: Place) -> bool {
                     }
                 }
             }
-            WorldElem(_) => ty = t.world_element(ty)
-            WorldBuffer => ty = t.world_storage(ty)
             Index(_) => match t.kind(ty) {
                 Array(e, _) => ty = e
                 _ => {}
@@ -1222,8 +1218,6 @@ fn raw_operand(t: Types, body: Body, o: Operand) -> bool {
                             _ => ty = t.field_tys(ty)[i as i64]
                         }
                     }
-                    WorldElem(_) => ty = t.world_element(ty)
-                    WorldBuffer => ty = t.world_storage(ty)
                     Index(_) => match t.kind(ty) { Array(e, _) => ty = e, _ => {} }
                 }
             }
@@ -1272,8 +1266,6 @@ fn view_field(t: Types, body: Body, o: Operand, k: u32) -> Option((i64, bool)) {
                     _ => ty = t.field_tys(ty)[i as i64]
                 }
             }
-            WorldElem(_) => ty = t.world_element(ty)
-            WorldBuffer => ty = t.world_storage(ty)
             Index(_) => match t.kind(ty) {
                 Array(e, _) => ty = e
                 _ => return None
@@ -1319,8 +1311,6 @@ fn scalar_operand(t: Types, body: Body, o: Operand) -> bool {
                     _ => ty = t.field_tys(ty)[i as i64]
                 }
             }
-            WorldElem(_) => ty = t.world_element(ty)
-            WorldBuffer => ty = t.world_storage(ty)
             Index(_) => match t.kind(ty) {
                 Array(e, _) => ty = e
                 _ => return false
@@ -1328,7 +1318,7 @@ fn scalar_operand(t: Types, body: Body, o: Operand) -> bool {
         }
     }
     match t.kind(ty) {
-        WorldId(_) | Int(_) | Float(_) | Bool => true
+        Int(_) | Float(_) | Bool => true
         _ => false
     }
 }
@@ -1534,8 +1524,7 @@ fn holds_closure(t: Types, ty: u32, inout seen: Vec(u32)) -> bool {
             }
             false
         }
-        WorldId(_) | WorldArena(_, _, _) | Int(_) | Float(_) | Bool | Str | Never | FnPtr(_) |
-            Type => false
+        Int(_) | Float(_) | Bool | Str | Never | FnPtr(_) | Type => false
     }
 }
 
@@ -1796,11 +1785,7 @@ fn overlap(a: Place, b: Place) -> bool {
         k = b.proj.len()
     }
     for i in 0..k {
-        if a.proj[i] == Proj.WorldBuffer || b.proj[i] == Proj.WorldBuffer {
-            return true
-        }
         match a.proj[i] {
-            WorldElem(_) => return true
             Field(x) => match b.proj[i] {
                 Field(y) => {
                     if x != y {
@@ -1831,12 +1816,6 @@ fn name(body: Body, p: Place) -> String {
 }
 
 fn conflict(body: Body, q: Place, access: Access, span: Span, cx: Ctx) -> Result((), Diag) {
-    for pr in q.proj {
-        match pr {
-            WorldElem(l) => conflict(body, Place.local(l), Access.Read, span, cx)?
-            _ => {}
-        }
-    }
     let at = cx.lc.rows.at(q.local as i64)
     if at < 0 { return Ok(()) }
     // Only loans of this local can overlap. Visit them in source order.

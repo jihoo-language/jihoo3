@@ -104,7 +104,7 @@ impl sema.Sema {
     ) -> Result(Option(Val), Diag) {
         if n == "inverse" {
             let f = self.inverse_decl(fb, args, span)?
-            return Ok(Some(self.fn_value(f, Vec(CVal).new(), span, fb.env.world.is_some())?))
+            return Ok(Some(self.fn_value(f, Vec(CVal).new(), span)?))
         }
         let env = fb.env.clone()
         match self.reflect_const(n, args, env, exp, span)? {
@@ -312,9 +312,6 @@ impl sema.Sema {
             )?))
         }
         if n == "forget" {
-            if fb.env.world.is_some() {
-                return Err(Diag.new(span, "forget is not admitted in a world"))
-            }
             // forget(v): v's destructor does not run.
             arity(args, 1, n, span)?
             let v = self.expr(&fb, args[0], None)?

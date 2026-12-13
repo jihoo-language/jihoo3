@@ -48,9 +48,6 @@ pub struct Ast {
     pub divisor: Option(u32)
     // The standard memory module, identified by its loaded file.
     pub mem: Option(u32)
-    pub world_storage: Option(u32)
-    pub world_std: Map(String, u32)
-    pub standard_modules: Set(u32)
     // Loaded only on explicit import or when it is the root.
     pub erasure: Option(u32)
     pub pebble: Option(u32)
@@ -458,20 +455,6 @@ fn load_all(
     let history = l.standard_module("std/history", &cache)
     let divisor = l.standard_module("std/divisor", &cache)
     let mem = l.standard_module("std/mem", &cache)
-    let world_storage = l.standard_module("std/world_storage", &cache)
-    var world_std = Map(String, u32).new()
-    for name in ["vec", "map", "string", "io"] {
-        match l.standard_module(("std/" + name).as_str(), &cache) {
-            Some(m) => { world_std.insert(name.to_string(), m); }
-            None => {}
-        }
-    }
-    var standard_modules = Set(u32).new()
-    for i, m in l.modules {
-        if m.name.as_str().starts_with("std.") && l.root_name(m.path.as_str(), &cache) == m.name {
-            standard_modules.insert(i as u32)
-        }
-    }
     let erasure = l.standard_module("std/erasure", &cache)
     let pebble = l.standard_module("std/pebble", &cache)
     match l {
@@ -483,9 +466,6 @@ fn load_all(
             history: history,
             divisor: divisor,
             mem: mem,
-            world_storage: world_storage,
-            world_std: world_std,
-            standard_modules: standard_modules,
             erasure: erasure,
             pebble: pebble,
             derive: derive,
@@ -817,23 +797,8 @@ pub fn identity(
     key.push(library.to_string())
     key.push(a.root.to_string())
     key.push(a.entry.clone())
-    for slot in [
-        a.prelude,
-        a.derive,
-        a.mem,
-        a.history,
-        a.divisor,
-        a.erasure,
-        a.pebble,
-        a.world_storage
-    ] {
+    for slot in [a.prelude, a.derive, a.mem, a.history, a.divisor, a.erasure, a.pebble] {
         key.push(slot.unwrap_or(0xffffffff).to_string())
-    }
-    for name in ["vec", "map", "string", "io"] {
-        match a.world_std.get(name.to_string()) {
-            Some(m) => key.push(m.to_string())
-            None => key.push(String.new())
-        }
     }
     key.push(a.tests.len().to_string())
     for name in a.tests { key.push(name.clone()) }
@@ -843,11 +808,10 @@ pub fn identity(
         key.push(file.text.clone())
     }
     key.push(a.modules.len().to_string())
-    for i, m in a.modules {
+    for m in a.modules {
         key.push(m.name.clone())
         key.push(m.path.clone())
         key.push(m.ast.file.to_string())
-        key.push(a.standard_modules.contains(i as u32).to_string())
         key.push(m.imports.len().to_string())
         for edge in m.imports {
             key.push(edge.module.to_string())

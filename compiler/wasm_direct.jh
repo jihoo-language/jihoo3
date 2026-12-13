@@ -94,7 +94,7 @@ fn load_value(inout c: Code, ts: types.Types, t: u32) {
         }
         Float(32) => c.memory(0x2a, 2, 0)
         Float(_) => c.memory(0x2b, 3, 0)
-        WorldId(_) | Ptr(_) | Ref(_) | RefMut(_) | FnPtr(_) => c.memory(0x28, 2, 0)
+        Ptr(_) | Ref(_) | RefMut(_) | FnPtr(_) => c.memory(0x28, 2, 0)
         _ => {}
     }
 }
@@ -504,7 +504,7 @@ impl Emitter {
                 c.memory(0x28, 2, 0)
                 c.indirect(self.m.signature([bin.I32], bin.VOID))
             }
-            Lambda(_, e, _) | WorldArena(_, _, e) => self.drop_field(&c, e, 0)
+            Lambda(_, e, _) => self.drop_field(&c, e, 0)
             Array(e, n) => if n > 0 && self.p.types.needs_drop(e) {
                 // A zero-sized element can still have a destructor.
                 let left = c.local(bin.I64)
@@ -576,13 +576,6 @@ impl Emitter {
                             _ => self.p.types.field_tys(t)[i as i64]
                         }
                     }
-                }
-                WorldBuffer => t = self.p.types.world_storage(t)
-                WorldElem(l) => {
-                    c.memory(0x28, 2, 0)
-                    frame.read(&c, self.p.types, b, l)
-                    t = self.p.types.world_element(t)
-                    scaled(&c, bin.I32, self.size(t))
                 }
                 Index(l) => {
                     let it = b.locals[l as i64].ty

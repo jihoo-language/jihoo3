@@ -40,7 +40,6 @@ use `out/dev-jihoo` from the repository root.
 - [Values and ownership](language/ownership.md)
 - [Borrowing](language/borrowing.md)
 - [Data by index](language/data-oriented.md)
-- [Closed monotone arena worlds](language/worlds.md)
 - [Threads](language/threads.md)
 
 ### Functions and types

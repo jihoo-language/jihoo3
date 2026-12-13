@@ -1,9 +1,0 @@
-// error: current world binder
-
-fn f() -> WorldId(W) {
-    world W (items: i64) {
-        items.add(1)
-    }
-}
-
-fn main() {}
