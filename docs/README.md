@@ -3,8 +3,9 @@
 ## Project
 
 - [Build the compiler and run a program](../README.md)
-- [Roadmap and first proposed judgment](../ROADMAP.md)
+- [Roadmap and verified closed judgment](../ROADMAP.md)
 - [Formal verification-driven development (FVDD)](../FVDD.md)
+- [Kernel source](../kernel/typing.jh) · [Typing proof](../proofs/Typing.lean) · [Native cases](../tests/kernel.jh)
 - [Contributor guide](../AGENTS.md)
 - [Claude entry point](../CLAUDE.md)
 

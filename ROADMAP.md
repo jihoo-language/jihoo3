@@ -1,51 +1,39 @@
 # jihoo3 roadmap
 
-**Now** · The Jihoo compiler is ready. Kernel development has yet to
-begin. There are no verified typing rules in this repository.
+**Now** · The [closed checker](kernel/typing.jh) and its
+[Lean proof](proofs/Typing.lean) cover a single typing judgment.
+Run [`./verify`](verify) from the repository root to reproduce the result.
 
-**Next** · Choose one judgment, implement its decision procedure in Jihoo
-and check a theorem about that exact implementation. Stop there long
-enough to demonstrate that a wrong rule breaks verification.
-
-## Where the first rule belongs
-
-Keep the host compiler in `compiler/`. Introduce `kernel/` for the Jihoo
-checker and `proofs/` for its specification and proofs together in the
-first verified change. Both the examples and the proof process must use
-the same checker source. Start with a direct function call so that the
-first theorem has a small, visible boundary.
+**Next** · Consider one variable rule. Keep the closed result available
+as the empty-context case. The kernel has no variables or binders yet.
 
 ## First milestone — one judgment
 
-A candidate is a language with the closed terms `true` and `false` and the
-types `Bool` and `Empty`. Both terms inhabit `Bool`. No term inhabits
-`Empty`. This gives a meaningful rejection case without binders, reduction,
-universes, a parser or a new compiler command.
+The language has two closed terms and two types. The independent
+`Derives` relation has one introduction rule for each Boolean literal.
+There is no reduction or conversion.
 
-| Proposed input | Expected result |
-| --- | --- |
-| `true` at `Bool` | Accept |
-| `false` at `Bool` | Accept |
-| `true` at `Empty` | Reject |
-| `false` at `Empty` | Reject |
+| Term | Requested type | `typing.check` |
+| --- | --- | --- |
+| `true` | `Bool` | Accept |
+| `false` | `Bool` | Accept |
+| `true` | `Empty` | Reject |
+| `false` | `Empty` | Reject |
 
-The first change is complete when all of the following hold.
+The first milestone is complete at the source level.
 
-- An independent typing judgment specifies the rules. The Jihoo checker
-  used by the examples is the one the proof covers.
-- A machine-checked theorem relates acceptance to derivability for every
-  term and type in the fragment. Derive rejection at `Empty`. Include
-  positive evidence so that rejecting everything cannot pass.
-- One documented command runs the examples and proofs from a clean
-  checkout and in CI. Record the tool versions, assumptions and timings
-  for a clean run and a second run after a small checker edit.
-- With the specification fixed, temporarily allow `true` at `Empty`.
-  Confirm that the changed checker still compiles and the proof of
-  soundness fails even with the example tests skipped. Restore the
-  checker and verify again.
+- `Kernel.verified` links the complete Jihoo file to an ordered match,
+  proves that evaluation returns a result for every input and relates
+  acceptance to derivability in both directions.
+- `Kernel.no_empty` excludes every closed derivation at `Empty`.
+  `Kernel.reject_empty` transfers that result to the checker.
+- The [native caller](tests/kernel.jh) exercises all four inputs. The
+  [kernel workflow](.github/workflows/kernel.yml) also changes the
+  decision on `true` at `Empty` and requires the proof to fail with
+  the example checks disabled.
 
-The [FVDD guide](FVDD.md) explains how to keep that connection intact.
-The first milestone is a proposal. It has no implementation here yet.
+See [FVDD](FVDD.md) for the source interpretation, trusted assumptions,
+measured feedback time and procedure for extending the result.
 
 ## Second milestone — one new rule
 

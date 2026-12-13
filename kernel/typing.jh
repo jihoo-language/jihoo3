@@ -1,0 +1,11 @@
+pub enum Term { True, False }
+pub enum Ty { Bool, Empty }
+
+pub fn check(term: Term, ty: Ty) -> bool {
+    match (term, ty) {
+        (True, Bool) => true
+        (False, Bool) => true
+        (True, Empty) => false
+        (False, Empty) => false
+    }
+}

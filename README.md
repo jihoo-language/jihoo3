@@ -1,19 +1,35 @@
 # jihoo3
 
-jihoo3 starts with a working, self-hosted Jihoo compiler. The next project
-is a small type theory kernel whose implementation and formal proofs grow
-one rule at a time.
+jihoo3 pairs a self-hosted Jihoo compiler with a small type theory kernel.
+Each new judgment comes with a machine-checked proof about the Jihoo
+implementation.
 
-**Current status.** The compiler builds and runs Jihoo programs. There is
-no type theory kernel, proof language or formal verification job in this
-tree yet. You can develop the compiler offline without a proof assistant.
+The first [checker](kernel/typing.jh) decides whether `true` or `false`
+has type `Bool` or `Empty`. Both terms have type `Bool`. Neither has type
+`Empty`. The [Lean proof](proofs/Typing.lean) covers every input in this
+closed fragment. Variables, binders and dependent types are future work.
 
 [Roadmap](ROADMAP.md) · [Formal verification-driven development](FVDD.md) ·
 [Compiler documentation](docs/README.md) · [Contributor guide](AGENTS.md)
 
+## Verify the kernel
+
+On Linux with the [host build tools](#run-a-program), Python 3 and
+[Lean 4.36.0](https://github.com/leanprover/lean4/releases/tag/v4.36.0), run
+the following command from the repository root.
+
+```sh
+./verify
+```
+
+It prepares the compiler, checks which source the [caller](tests/kernel.jh)
+loads, runs the proof and executes all four cases. See the [FVDD guide](FVDD.md)
+for setup, the exact theorem and the limits of the proof.
+
 ## Run a program
 
-On x86_64 or aarch64 Linux with glibc, start in the repository root.
+The compiler builds offline without Lean. On x86_64 or aarch64 Linux with
+glibc, start in the repository root.
 
 ```sh
 ./dev

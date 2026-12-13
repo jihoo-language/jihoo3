@@ -1,0 +1,45 @@
+name: Kernel
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install the pinned Lean toolchain
+        run: |
+          tag=$(cut -d: -f2 proofs/lean-toolchain)
+          archive="lean-${tag#v}-linux.tar.zst"
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 "https://github.com/leanprover/lean4/releases/download/$tag/$archive" -o "$archive"
+          echo "2b7ab1ed8b92d2e6abfaf41344823b510064dbc9c0260cac73eb496ab2dea6eb  $archive" | sha256sum -c -
+          tar --zstd -xf "$archive"
+          echo "$RUNNER_TEMP/${archive%.tar.zst}/bin" >> "$GITHUB_PATH"
+      - name: Check the Jihoo implementation, proofs and native cases
+        run: ./verify
+      - name: Confirm that accepting true at Empty breaks soundness
+        run: |
+          cp kernel/typing.jh "$RUNNER_TEMP/typing.jh"
+          trap 'cp "$RUNNER_TEMP/typing.jh" kernel/typing.jh' EXIT
+          sed -i 's/(True, Empty) => false/(True, Empty) => true/' kernel/typing.jh
+          out/dev-jihoo run --no-cache -I . tests/kernel.jh > "$RUNNER_TEMP/cases"
+          printf 'true\ntrue\ntrue\nfalse\n' | diff -u - "$RUNNER_TEMP/cases"
+          if ./verify --proof-only > "$RUNNER_TEMP/negative.log" 2>&1; then
+            echo 'An unsound checker passed verification'
+            exit 1
+          fi
+          cat "$RUNNER_TEMP/negative.log"
+          grep -Fq 'Kernel.exact_source checked with axioms' "$RUNNER_TEMP/negative.log"
+          grep -Fq 'Kernel.total checked with axioms' "$RUNNER_TEMP/negative.log"
+          grep -Fxq 'case empty.tru' "$RUNNER_TEMP/negative.log"
+          grep -Fq 'Kernel.sound has an incomplete proof' "$RUNNER_TEMP/negative.log"

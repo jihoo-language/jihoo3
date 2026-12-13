@@ -1,112 +1,133 @@
 # Formal verification-driven development
 
 In jihoo3, a kernel rule and the proof that justifies it are one change.
-Start while a reader can still see the whole checker at once. Keep the
-interval between changing a rule and checking its consequences short.
+Start with the smallest useful judgment and recheck the consequences of
+each edit before adding another rule.
 
-This is the development plan for the [first kernel](ROADMAP.md).
-Today the repository contains the host compiler and no proof checker.
-There is no proof command to run yet.
+## Run the check
 
-## What needs a proof?
+Use the [Linux compiler environment](README.md#run-a-program), Python 3
+and [Lean 4.36.0](https://github.com/leanprover/lean4/releases/tag/v4.36.0).
+With elan on `PATH`, `elan toolchain install "$(cat proofs/lean-toolchain)"`
+installs the pinned version. A direct installation also works if `lean -V`
+prints `4.36.0`. There are no external Lean packages. Once Lean is
+installed, verification works offline.
 
-Suppose a program constructs a derivation of a statement about array
-bounds. That derivation exercises the checker on one statement. A theorem
-about the checker must explain **every** successful result, including
-results on inputs nobody thought to test.
+```sh
+./verify
+```
 
-For a first closed language, let `Derives(t, A)` be an independently
-defined typing judgment. The first implementation theorem can be stated
-as follows.
+The [driver](verify) builds or reuses the development compiler, checks
+its inputs, typechecks the caller, runs Lean and compares the native
+program's four decisions with the expected results. Failure at any step
+returns a nonzero exit status. Use `./verify --proof-only` to skip native
+execution while still checking the source and proof.
+
+## What the first theorem says
+
+The [first judgment](ROADMAP.md#first-milestone--one-judgment) asks whether
+a closed Boolean literal has a specified type. In [Typing.lean](proofs/Typing.lean),
+`Derives` has two independent introduction rules. Each literal inhabits
+`Bool`. There is no rule for `Empty`.
 
 ```text
 For every term t and type A,
-    check(t, A) = accept  ↔  Derives(t, A).
+    check(t, A) = true  ↔  Derives(t, A).
 ```
 
-The forward direction rules out accepting a term without a derivation.
-The reverse direction rules out silently rejecting valid terms. The
-equivalence still leaves the rules themselves open to question. Prove
-a separate consequence, such as the absence of a closed inhabitant of
-`Empty`.
-
-As the language grows, give each claim a precise scope. A theorem about
-typing alone leaves questions about computation, consistency, termination
-and canonicity open. If a resource limit can stop a check, state exactly
-what the theorem assumes about that outcome.
-
-## One change at a time
-
-1. **State the claim.** Write down the new judgment, its assumptions,
-   one acceptance and one rejection. List the earlier results that might
-   change. Try a derivation using existing rules first.
-2. **Implement the smallest rule.** Keep the entry point used by callers
-   visible. When a front end constructs terms or proposes a derivation,
-   have the kernel check the evidence before accepting it.
-3. **Prove the claim.** Connect the implementation to the independent
-   rules. Extend the affected proofs, including any lemmas about binding,
-   substitution or computation. Check the previous results again.
-4. **Challenge the connection.** Temporarily accept the known bad case
-   in the Jihoo checker. Keep the specification and proof fixed. Run
-   the proof independently of the examples, then restore the checker
-   and rerun verification.
-5. **Record the result.** Name the source entry point, checked theorems,
-   trusted assumptions, command and measured time. Explain which cases
-   remain outside the claim. Only then move to the next rule.
-
-If the proof stalls, shrink the change or reconsider the rule. Keep the
-last verified fragment usable while working on the next one.
+`Kernel.sound` establishes the forward direction, so every acceptance has
+a derivation. `Kernel.complete` establishes the reverse direction, so a
+checker that rejects everything fails. `Kernel.no_empty` excludes a closed
+derivation at `Empty` by inspection of the rules. `Kernel.reject_empty`
+then follows from soundness.
 
 ## Which code did we verify?
 
-Trace a successful check from the caller to the decision it relies on.
-Every way to return success must be covered by the stated theorem or
-explicitly excluded from the verified interface. A second, unchecked
-success path would invalidate the claim about the whole interface.
+1. The [native caller](tests/kernel.jh) imports `kernel.typing` and calls
+   [`typing.check`](kernel/typing.jh) directly. The driver checks the
+   compiler's dependency manifest. The import must resolve to that exact
+   file and the checker has no explicit imports. The driver also rejects
+   additional Jihoo files under `kernel/` until coverage is extended.
+2. Lean's `include_str` reads the Jihoo file on every run. An elaborator
+   proposes an ordered list of match arms. For each pattern, both possible
+   Boolean results are candidates. The elaborator reads the decision from
+   the source without consulting `Derives`.
+3. `Kernel.exact_source` proves that rendering those arms with the enum
+   declarations, function signature and match produces the entire source
+   string. Lean checks the equality by kernel reduction. An omitted arm,
+   an extra helper or unsupported code cannot silently disappear.
+4. `Kernel.run` takes the first matching arm. A missing match yields
+   `none`. `Kernel.total` proves that every input has an answer, allowing
+   `Kernel.check` to extract the Boolean without a default.
+5. `Kernel.verified` joins the source equality, evaluation result and
+   equivalence with `Derives` in one theorem. The native run separately
+   checks that the compiled program behaves as expected on every input.
 
-One possible starting point is to reflect a small, pure subset of Jihoo
-into Lean. If that approach is chosen, the verification command should
-regenerate its inputs from the source that the Jihoo compiler actually
-loads. An unsupported operation, an unexpected import or an outdated
-generated definition should stop verification. A hand-maintained copy
-can drift even when the two versions pass the same examples.
+The supported source syntax is deliberately small. It consists of the
+two enums and a single match on a pair with literal results. Arm order
+and results can change. Even a comment or a spacing change outside the
+renderer fails the source equality. Extend the syntax and its interpretation
+together when a new rule needs more expressive code.
 
-Document what the translation assumes. A proof about a reflected
-definition still relies on the translator unless its correspondence
-with Jihoo has also been proved. State what is trusted about the proof
-assistant, axioms, compiler, runtime and machine arithmetic. Audit the
-assumptions of the published results, including those used by helper
-lemmas. A placeholder or an axiom restating the claim leaves it open.
+## Trusted assumptions
+
+The proof relies on Lean's kernel and the source text supplied by
+`include_str`. The interpretation assumes Jihoo gives these constructors,
+pair patterns, ordered matches and Boolean literals the meanings used by
+`Arm.line` and `run`. The source equality checks the proposed syntax
+independently of the extraction algorithm.
+
+The verification command relies on the file system, the driver and the
+compiler's report of module resolution. Compilation, the runtime and
+hardware remain trusted for native execution. The theorem covers this
+source fragment. Correctness of code generation and results about larger
+type theories remain open.
+
+The audit at the end of the Lean file checks transitive axiom dependencies.
+The typing, totality and rejection results use no axioms. Only
+`exact_source` and `verified` may use propositional extensionality
+(`propext`) through the string operations. An incomplete proof, a new
+axiom or a missing audit result fails verification.
 
 ## How to test the first proof
 
-For the [proposed closed language](ROADMAP.md#first-milestone--one-judgment),
-change just the decision on `true` at `Empty`. Run the same verification
-command with a way to select the proof step on its own. That step must
-still refresh the implementation from source.
+In a disposable checkout, keep the specification and proof fixed. Change
+`(True, Empty) => false` to `(True, Empty) => true` in `kernel/typing.jh`.
 
-| Observation after the edit | What it establishes |
-| --- | --- |
-| Jihoo accepts the changed source and returns `accept` on the bad input | The decision used by the caller changed. |
-| The prover sees the changed decision and can still load the independent rules | The implementation reached the proof without changing the specification. |
-| The forward implication fails at the changed case | The proof detects an unsound decision. |
-| Restoring the source makes the theorem check again | The check is reproducible. |
+```sh
+./dev --fast
+out/dev-jihoo run --no-cache -I . tests/kernel.jh
+./verify --proof-only
+```
 
-A syntax error, a failed example or a stale-file warning alone leaves
-this experiment incomplete. If verification still passes, trace the
-source and helper definitions used by the prover before adding any rule.
+The native caller must compile and print `true`, `true`, `true`, `false`
+on separate lines. Lean must reject the `empty.tru` case of `Kernel.sound`.
+A failed compilation or example alone leaves the experiment incomplete.
+Restore the decision and run `./verify` again. The [kernel workflow](.github/workflows/kernel.yml)
+also exercises the bad decision on pull requests and pushes to `main`.
 
-## Fast feedback
+## Feedback time
 
-Give the first rule a single reproducible verification command. It should
-run the Jihoo cases, refresh the implementation seen by the prover, check
-all affected theorems and report failures with a nonzero exit status.
-Measure a clean run and an incremental run after editing the checker.
-Time the edited run from the source change through the final proof check,
-including translation. If feedback is already slow on one rule, fix that
-cost while the checker is small.
+One x86_64 Linux run with Python 3.15.2, Lean 4.36.0 and Jihoo 0.1.0-dev
+took **6.75 s** from a clean checkout with Lean already installed. This
+included building the host compiler. Swapping the `(False, Bool)` and
+`(True, Empty)` arms took **1.31 s** from saving the edit through the end
+of `./verify`, including source reflection and native execution. The arms
+are disjoint, so the edit changes the checked text and preserves the result.
+These are observations on one machine.
 
-Keep compiler-only development offline. Once kernel work begins, run the
-same verification on changes to the kernel, its dependencies, translation
-and proofs. A passing compiler test suite by itself makes no claim about
-a future type theory kernel.
+## Extending the kernel
+
+1. State one judgment, its assumptions and one acceptance and rejection.
+   Check whether existing rules suffice and list earlier results at risk.
+2. Implement one decision in the public entry point. Cover each success
+   path and every dependency it uses. Keep the typing rules independent.
+3. Prove the changed claim and recheck earlier results. A resource limit
+   or a new failure outcome needs an explicit place in the statement.
+4. Introduce a deliberate error and confirm the proof catches it. Restore
+   the implementation and rerun the check.
+5. Record the theorems, assumptions and feedback time after an actual
+   source edit in the [roadmap](ROADMAP.md) or here.
+
+If verification becomes expensive or a proof stalls, shrink the rule or
+improve the lemmas. Keep the last verified fragment usable throughout.

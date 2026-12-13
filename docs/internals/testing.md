@@ -64,6 +64,11 @@ formatting, runs selected programs and diagnostics with `out/jihoo` and
 tests the language server and compiler service. The workflow lists the
 exact commands to reproduce locally.
 
+The [kernel workflow](../../.github/workflows/kernel.yml) runs
+[`./verify`](../../verify) with the pinned Lean toolchain. It also
+requires a deliberately wrong decision to break the soundness proof.
+See [FVDD](../../FVDD.md) for how to reproduce both checks.
+
 ## Explicit validation before a push
 
 For compiler code changes, finish focused work first. When preparing to
@@ -89,5 +94,5 @@ The optional `./dev --fast compat` builds the LLVM driver. To run its
 native compatibility suites, supply LLVM 23, clang, lld and compiler-rt
 and set `JIHOO_COMPAT=1`. These are separate from the normal build.
 
-These tests cover the host compiler. The [FVDD plan](../../FVDD.md)
-describes the separate evidence a future kernel change will require.
+The compiler suites cover the host. Run `./verify` separately when
+checking a change to the type theory kernel.

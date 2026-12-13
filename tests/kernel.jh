@@ -1,0 +1,8 @@
+import kernel.typing
+
+fn main() {
+    println(typing.check(typing.Term.True, typing.Ty.Bool))
+    println(typing.check(typing.Term.False, typing.Ty.Bool))
+    println(typing.check(typing.Term.True, typing.Ty.Empty))
+    println(typing.check(typing.Term.False, typing.Ty.Empty))
+}

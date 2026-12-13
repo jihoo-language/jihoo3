@@ -1,15 +1,20 @@
 # Working in jihoo3
 
 Read the [current milestone](ROADMAP.md) before planning kernel work.
-This starting tree contains the Jihoo compiler. The proposed type theory
-kernel has no implementation yet. Keep ordinary compiler changes separate
-from new proof rules.
+The closed kernel accepts Boolean literals at `Bool` and rejects them at
+`Empty`. Keep ordinary compiler changes separate from new proof rules.
 
 ## When changing the kernel
 
-Follow [formal verification-driven development](FVDD.md). Introduce
-`kernel/` and `proofs/` with the first checked rule. Keep the host
-compiler build independent of the proof tools.
+Follow [formal verification-driven development](FVDD.md). Run `./verify`
+from the repository root when changing the kernel, the proof or their
+connection. `./verify --proof-only` isolates the proof from example execution.
+
+Keep the decision procedure in `kernel/`, the specification and proof in
+`proofs/` and callers in `tests/`. The [verification command](verify)
+checks the kernel file list and module resolution. Extend the proof
+coverage with each new source file. Keep the host compiler build
+independent of the proof tools.
 
 - Pick one judgment or one extension. State the claim and assumptions
   before writing the rule. Check whether existing rules already suffice.
@@ -28,7 +33,7 @@ compiler build independent of the proof tools.
   clearly marked until the corresponding implementation and proof exist.
 
 Passing the compiler's borrow and effect checks does not establish
-a theorem about the future kernel.
+a theorem about the type theory kernel.
 
 ## When changing the compiler
 
