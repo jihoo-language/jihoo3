@@ -7,7 +7,9 @@ from new proof rules.
 
 ## When changing the kernel
 
-Follow [formal verification-driven development](FVDD.md).
+Follow [formal verification-driven development](FVDD.md). Introduce
+`kernel/` and `proofs/` with the first checked rule. Keep the host
+compiler build independent of the proof tools.
 
 - Pick one judgment or one extension. State the claim and assumptions
   before writing the rule. Check whether existing rules already suffice.
@@ -16,8 +18,9 @@ Follow [formal verification-driven development](FVDD.md).
   specification independent of the checker's implementation.
 - Include the rule, machine-checked proof, positive and negative cases,
   and a repeatable verification command in the same change. Recheck
-  earlier results. When wiring up a new proof path, show that an incorrect
-  decision makes the proof fail.
+  earlier results. When wiring up a new proof path, [show that a wrong
+  decision breaks the proof](FVDD.md#how-to-test-the-first-proof) with
+  the specification fixed. Record the time to recheck after an edit.
 - If a proof is missing or a trusted assumption changes, report precisely
   what remains open. Resolve it or reduce the scope before starting
   another rule. Never count a skipped proof as a pass.

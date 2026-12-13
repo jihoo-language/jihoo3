@@ -7,6 +7,14 @@ begin. There are no verified typing rules in this repository.
 and check a theorem about that exact implementation. Stop there long
 enough to demonstrate that a wrong rule breaks verification.
 
+## Where the first rule belongs
+
+Keep the host compiler in `compiler/`. Introduce `kernel/` for the Jihoo
+checker and `proofs/` for its specification and proofs together in the
+first verified change. Both the examples and the proof process must use
+the same checker source. Start with a direct function call so that the
+first theorem has a small, visible boundary.
+
 ## First milestone — one judgment
 
 A candidate is a language with the closed terms `true` and `false` and the
@@ -29,11 +37,12 @@ The first change is complete when all of the following hold.
   term and type in the fragment. Derive rejection at `Empty`. Include
   positive evidence so that rejecting everything cannot pass.
 - One documented command runs the examples and proofs from a clean
-  checkout. Record the tool versions, assumptions and time for a second
-  run after a small edit.
+  checkout and in CI. Record the tool versions, assumptions and timings
+  for a clean run and a second run after a small checker edit.
 - With the specification fixed, temporarily allow `true` at `Empty`.
-  Confirm that the theorem fails on the changed checker, even if all
-  example tests are skipped. Restore the checker and verify again.
+  Confirm that the changed checker still compiles and the proof of
+  soundness fails even with the example tests skipped. Restore the
+  checker and verify again.
 
 The [FVDD guide](FVDD.md) explains how to keep that connection intact.
 The first milestone is a proposal. It has no implementation here yet.
@@ -70,3 +79,20 @@ Each row may take several increments. A working example of a path or a
 dependent function is useful only once the rules behind it have their
 own evidence. Syntax, tactics, editor integration and code extraction
 can wait for a checked interface.
+
+## Two possible applications
+
+Revisit the following problems once the kernel can express the required
+judgments. Neither is a prerequisite for starting the kernel.
+
+- **Slice bounds.** A position in `Fin(n)` carries evidence that it is
+  below `n`. A lookup also needs a connection between `n` and the actual
+  slice length. For a row-major offset, justify both the shape equation
+  and the arithmetic used to compute the offset.
+- **Arena identity.** Two arenas can have equal lengths and hold the
+  same element type. A bound alone cannot tell their IDs apart. A
+  replacement for closed worlds would need a fresh identity for each
+  arena, a scope that prevents IDs from escaping and a proof that
+  appending preserves the validity of earlier IDs. The existing
+  [`Arena(T)`](docs/language/data-oriented.md#arenas-and-ids) checks
+  the element type at compile time and the position at runtime.

@@ -32,13 +32,19 @@ To try a successful program and an expected borrow error, run the two
 ./dev test tests/run/basics.jh tests/fail/borrow_mut_twice.jh
 ```
 
-## What came over
+## Host compiler
 
-The compiler, libraries, examples and tests come from jihoo2 at
+The compiler, libraries, examples and tests started from jihoo2 commit
 `849a9b0ac3ffb4c29a99784855ad4ac58cbbf87e`, before its Cubical checker.
-Ordinary indexing and slicing keep their runtime bounds checks.
+This tree omits the quantum and GPU libraries, certified slice operations
+and closed arena worlds. For ordinary programs, use
+[slice iteration](docs/language/effects.md#avoiding-panic-checks),
+checked indexing and [typed arenas](docs/language/data-oriented.md).
+The [compiler workflow](docs/internals/testing.md#continuous-integration)
+checks the host build and selected programs.
 
 The executable keeps the name `jihoo`. `out/dev-jihoo --version` prints
 `jihoo 0.1.0-dev`. The [bootstrap archives](bootstrap/) still contain
 Jihoo `0.6.0` with their original checksums.
+
 The source is distributed under [Apache-2.0](LICENSE).

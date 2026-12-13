@@ -46,9 +46,10 @@ what the theorem assumes about that outcome.
 3. **Prove the claim.** Connect the implementation to the independent
    rules. Extend the affected proofs, including any lemmas about binding,
    substitution or computation. Check the previous results again.
-4. **Challenge the connection.** Make a temporary change that accepts
-   the known bad case. With the specification unchanged, check that the
-   formal proof itself fails. Restore the rule and rerun verification.
+4. **Challenge the connection.** Temporarily accept the known bad case
+   in the Jihoo checker. Keep the specification and proof fixed. Run
+   the proof independently of the examples, then restore the checker
+   and rerun verification.
 5. **Record the result.** Name the source entry point, checked theorems,
    trusted assumptions, command and measured time. Explain which cases
    remain outside the claim. Only then move to the next rule.
@@ -77,13 +78,33 @@ assistant, axioms, compiler, runtime and machine arithmetic. Audit the
 assumptions of the published results, including those used by helper
 lemmas. A placeholder or an axiom restating the claim leaves it open.
 
+## How to test the first proof
+
+For the [proposed closed language](ROADMAP.md#first-milestone--one-judgment),
+change just the decision on `true` at `Empty`. Run the same verification
+command with a way to select the proof step on its own. That step must
+still refresh the implementation from source.
+
+| Observation after the edit | What it establishes |
+| --- | --- |
+| Jihoo accepts the changed source and returns `accept` on the bad input | The decision used by the caller changed. |
+| The prover sees the changed decision and can still load the independent rules | The implementation reached the proof without changing the specification. |
+| The forward implication fails at the changed case | The proof detects an unsound decision. |
+| Restoring the source makes the theorem check again | The check is reproducible. |
+
+A syntax error, a failed example or a stale-file warning alone leaves
+this experiment incomplete. If verification still passes, trace the
+source and helper definitions used by the prover before adding any rule.
+
 ## Fast feedback
 
 Give the first rule a single reproducible verification command. It should
 run the Jihoo cases, refresh the implementation seen by the prover, check
 all affected theorems and report failures with a nonzero exit status.
 Measure a clean run and an incremental run after editing the checker.
-A quick run with unchanged inputs alone says little about the work loop.
+Time the edited run from the source change through the final proof check,
+including translation. If feedback is already slow on one rule, fix that
+cost while the checker is small.
 
 Keep compiler-only development offline. Once kernel work begins, run the
 same verification on changes to the kernel, its dependencies, translation
