@@ -29,6 +29,7 @@ class Client:
                                              "capabilities": capabilities})
         self.capabilities = result["capabilities"]
         assert result["serverInfo"]["name"] == "jihoo", result
+        self.version = result["serverInfo"]["version"]
         self.notify("initialized", {})
 
     def send(self, message):
@@ -103,6 +104,15 @@ def position(text, offset, utf8):
     column = before[before.rfind("\n") + 1:]
     units = len(column.encode()) if utf8 else len(column.encode("utf-16-le")) // 2
     return {"line": line, "character": units}
+
+
+def compiler_version(compiler):
+    client = Client(compiler, None)
+    client.close()
+    assert client.version
+    for flag in ("--version", "-V"):
+        output = subprocess.check_output([compiler, flag], cwd=ROOT, timeout=30)
+        assert output == f"jihoo {client.version}\n".encode(), (flag, output, client.version)
 
 
 def malformed_json_number(compiler):
@@ -839,6 +849,7 @@ def main():
     parser.add_argument("--compiler", type=Path, default=ROOT / "out/jihoo")
     compiler = parser.parse_args().compiler.resolve()
 
+    compiler_version(compiler)
     malformed_json_number(compiler)
     with tempfile.TemporaryDirectory(prefix="jihoo-lsp-") as directory:
         directory = Path(directory)

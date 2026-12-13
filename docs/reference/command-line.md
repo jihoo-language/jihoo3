@@ -20,8 +20,10 @@ jihoo emit-program <file.jh>                  print every module a program loads
 jihoo --version                               print the compiler's version
 ```
 
-`jihoo --version` (or `-V`) prints the compiler version, currently
-`jihoo 0.6.0`. Use `jihoo --help` to see the available commands.
+`jihoo --version` (or `-V`) prints `jihoo 0.1.0-dev` for this checkout.
+The language server reports the same version during initialization.
+[The seed version](../../bootstrap/VERSION) identifies the compiler that
+starts the build. Use `jihoo --help` to see the available commands.
 
 `emit-tokens` prints one token per line (its byte range, whether a newline
 came before it, the token), and `emit-ast` the syntax tree as
