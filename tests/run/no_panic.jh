@@ -1,19 +1,16 @@
-// Certified slice accesses and wrapping arithmetic leave no panic checks.
-
-import std.extent
-
+// Slice iteration and wrapping addition need no panic checks.
 #[no_panic]
 #[no_alloc]
 fn sum(xs: [i64]) -> i64 {
     var s = 0
-    let n = xs.len as u64
-    for i in 0..n { s +%= extent_at(xs, i) }
+    for x in xs { s +%= x }
     s
 }
 
 #[no_panic]
 fn first(xs: [i64]) -> i64 {
-    if 0 < xs.len as u64 { extent_at(xs, 0) } else { 0 }
+    for x in xs { return x }
+    0
 }
 
 #[no_panic]
@@ -37,6 +34,8 @@ fn main() {
     //> 14
     println(first(v))
     //> 3
+    println(first(v[..0]))
+    //> 0
     println(clamp(9, 0, 5))
     //> 5
     println(count(v, fn(x) { x > 2 }))

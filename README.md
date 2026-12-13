@@ -36,10 +36,7 @@ To try a successful program and an expected borrow error, run the two
 
 The compiler, libraries, examples and tests come from jihoo2 at
 `849a9b0ac3ffb4c29a99784855ad4ac58cbbf87e`, before its Cubical checker.
-The [slice extent checker](compiler/extent.jh) comes from
-`36a91e82f76453046ca55fe496cb1427f3e45cf8`. That version tests small
-valuations directly, without the separate proof experiment. The production
-extent algorithm is the same.
+Ordinary indexing and slicing keep their runtime bounds checks.
 
 The executable keeps the name `jihoo` and compiler version `0.6.0`.
 The [bootstrap archives](bootstrap/) retain their original checksums.

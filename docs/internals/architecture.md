@@ -88,7 +88,6 @@ it bootstraps the next ([Self-hosting](self-hosting.md)).
 | `elab.jh` | initialization: use after move, drop elaboration and drop flags |
 | `check.jh` | the borrow kernel: exclusivity and the lifetimes of views |
 | `effects.jh` | structural checks for `#[no_alloc]` and `#[no_panic]` |
-| `extent.jh` | exact shape and coordinate checks for certified slice access |
 | `service.jh` | foreground compilation with shared parsing and checked results |
 | `native_cache.jh`, `cache.jh` | keys for checked ELF objects and shared atomic cache storage |
 | `extras/llvm/compat.jh`, `extras/llvm/llvm.jh` | optional driver and MIR to LLVM IR text |
@@ -221,10 +220,9 @@ calls. It propagates them through direct calls and drops until no more
 functions gain the effect. This covers `check`, code generation and LSP.
 `JIHOO_NO_ELAB` bypasses these checks only for raw `emit-mir` dumps.
 
-Certified slice accesses are checked separately during lowering. The
-[extent checker](../language/extents.md) validates the bounds of these
-accesses before MIR is emitted, so they introduce no bounds assertion for
-[`#[no_panic]`](../language/effects.md) to reject.
+An ordinary index operation can add a bounds assertion to the MIR.
+[Effect checking](../language/effects.md) treats that assertion as a
+possible panic even if the source contains an earlier length check.
 
 ## Code generation
 

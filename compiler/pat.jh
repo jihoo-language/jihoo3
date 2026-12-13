@@ -366,7 +366,7 @@ impl sema.Sema {
                         vk: VK.Place(Place.deref(result)),
                         ty: t,
                         temp: false,
-                        extent: body.ExtentValue.None
+                        literal_span: None
                     })
                 }
                 fb.body.locals[result as i64].ty = t
@@ -374,7 +374,7 @@ impl sema.Sema {
                     vk: VK.Place(Place.local(result)),
                     ty: t,
                     temp: true,
-                    extent: body.ExtentValue.None
+                    literal_span: None
                 })
             }
         }
@@ -1172,7 +1172,7 @@ impl sema.Sema {
                             vk: VK.Place(place),
                             ty: ty,
                             temp: true,
-                            extent: body.ExtentValue.None
+                            literal_span: None
                         }
                         let o = self.operand_part(&fb, v, span)?
                         let l = fb.declare(n.as_str(), ty, var_, VarKind.Owned, span)

@@ -24,8 +24,8 @@ Follow [formal verification-driven development](FVDD.md).
 - Update the roadmap with demonstrated results. Keep proposed features
   clearly marked until the corresponding implementation and proof exist.
 
-The compiler's borrow checker and slice extent analysis are existing
-compiler passes. They do not establish theorems about the future kernel.
+Passing the compiler's borrow and effect checks does not establish
+a theorem about the future kernel.
 
 ## When changing the compiler
 

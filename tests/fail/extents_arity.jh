@@ -1,4 +1,0 @@
-// error: `extent_slice` takes 3 argument(s), 2 given
-fn bad(xs: [i64]) -> [i64] {
-    extent_slice(xs, 0)
-}

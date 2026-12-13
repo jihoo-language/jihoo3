@@ -8,28 +8,23 @@ function and includes the calls that lead to the operation.
 
 ## Avoiding panic checks
 
-Ordinary indexing and slicing can emit bounds checks. Use
-[certified slice extents](extents.md) when a shape guard, an order comparison
-or a range loop establishes the needed bounds. `extent_at` and `extent_slice`
-are checked during lowering and emit no bounds assertion.
+Ordinary indexing and slicing can emit bounds checks. Iterate over the
+elements of a slice when you need to visit them in order. The loop below
+also works on an empty slice. Wrapping addition avoids an overflow check.
 
 ```jihoo
-import std.extent
-
 #[no_panic]
 #[no_alloc]
 fn sum(xs: [i64]) -> i64 {
     var s = 0
-    let n = xs.len as u64
-    for i in 0..n {
-        s +%= extent_at(xs, i)
-    }
+    for x in xs { s +%= x }
     s
 }
 
 #[no_panic]
 fn first(xs: [i64]) -> i64 {
-    if 0 < xs.len as u64 { extent_at(xs, 0) } else { 0 }
+    for x in xs { return x }
+    0
 }
 ```
 

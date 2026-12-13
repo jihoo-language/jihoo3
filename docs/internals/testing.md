@@ -13,8 +13,8 @@ fixtures also need a system C compiler.
 | Check the compiler with the seed | `./dev check compiler/main.jh` |
 | Build or refresh the development compiler | `./dev` |
 | Run one program | `out/dev-jihoo run examples/hello.jh` |
-| Exercise both sides of an extent check | `./dev test tests/run/extents.jh tests/fail/extents_missing_cut.jh` |
-| Test private functions in a compiler module | `out/dev-jihoo test compiler/extent.jh` |
+| Check allowed and rejected `#[no_panic]` functions | `./dev test tests/run/no_panic.jh tests/fail/no_panic.jh` |
+| Test private functions in a compiler module | `out/dev-jihoo test compiler/suggest.jh` |
 | Preview the affected cases | `./dev test --list` |
 
 Use exact cases during development. Without paths, `./dev test` selects

@@ -102,14 +102,6 @@ impl sema.Sema {
         exp: Option(u32),
         span: Span
     ) -> Result(Option(Val), Diag) {
-        if n == "extent_at" || n == "extent_slice" {
-            if fb.env.world.is_some() {
-                return Err(Diag.new(span, "extent operations are not admitted in a world"))
-            }
-            let slice = n == "extent_slice"
-            arity(args, if slice { 3 } else { 2 }, n, span)?
-            return Ok(Some(self.extent_access(&fb, args, slice, span)?))
-        }
         if n == "inverse" {
             let f = self.inverse_decl(fb, args, span)?
             return Ok(Some(self.fn_value(f, Vec(CVal).new(), span, fb.env.world.is_some())?))
@@ -1015,7 +1007,7 @@ impl sema.Sema {
                         vk: VK.Place(p.with(Proj.Field(i as u32))),
                         ty: fs[i].ty,
                         temp: temp,
-                        extent: body.ExtentValue.None
+                        literal_span: None
                     }))
                 }
                 None => {}
@@ -1034,7 +1026,7 @@ impl sema.Sema {
                 vk: VK.Place(p.with(Proj.Field(i as u32))),
                 ty: tys[i],
                 temp: temp,
-                extent: body.ExtentValue.None
+                literal_span: None
             }))
         }
         if n == "variant_of" || n == "variant_field" {
@@ -1088,7 +1080,7 @@ impl sema.Sema {
                 vk: VK.Place(fp),
                 ty: vs[v].fields[j],
                 temp: temp,
-                extent: body.ExtentValue.None
+                literal_span: None
             }))
         }
         if n == "make" || n == "make_variant" {
