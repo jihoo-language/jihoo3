@@ -1,0 +1,36 @@
+name: Compiler
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  compiler:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Verify both seed archives
+        run: python3 tests/bootstrap_seed.py
+      - name: Rebuild and compare stages 2 and 3
+        run: ./dev --fast bootstrap
+      - name: Check source formatting
+        run: out/jihoo fmt compiler extras/llvm lib scripts --check
+      - name: Exercise accepted and rejected programs
+        run: |
+          JIHOO_COMPILER=out/jihoo out/jihoo run tests/runner.jh -- --case \
+            examples/hello.jh tests/run/basics.jh tests/run/array_slices.jh \
+            tests/run/bounds.jh tests/run/no_panic.jh tests/run/arena.jh \
+            tests/run/arena_index_bounds.jh tests/run/reversible_inverse.jh \
+            tests/fail/borrow_mut_twice.jh tests/fail/no_panic.jh \
+            tests/fail/arena_id_type.jh tests/fail/inexact_integer_float.jh
+      - name: Check the language server and compiler service
+        run: |
+          python3 tests/lsp.py --compiler out/jihoo
+          python3 tests/service.py --compiler out/jihoo

@@ -56,6 +56,14 @@ builds set `JIHOO_PATH` to this checkout's `lib/`. For direct invocations
 from a shell that has another checkout on `JIHOO_PATH`, unset it or use
 `JIHOO_PATH="$PWD/lib"`.
 
+## Continuous integration
+
+On pull requests and pushes to `main`, the [compiler workflow](../../.github/workflows/compiler.yml)
+verifies both seed archives and bootstraps on x86_64 Linux. It checks
+formatting, runs selected programs and diagnostics with `out/jihoo` and
+tests the language server and compiler service. The workflow lists the
+exact commands to reproduce locally.
+
 ## Explicit validation before a push
 
 For compiler code changes, finish focused work first. When preparing to
