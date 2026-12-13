@@ -23,7 +23,7 @@ assertions. Failure at any step returns a nonzero exit status. Use
 `./verify --proof-only` to skip native execution while still checking the
 source and proof.
 
-## What the theorem says
+## Typing
 
 A context Γ lists the types of the available variables, starting at
 position zero. In [Typing.lean](proofs/Typing.lean), `Derives` gives
@@ -48,7 +48,38 @@ the requested type in that slot. Negative and out-of-range indices yield
 excludes every derivation at `Empty` in the empty context, and
 `Kernel.reject_empty` transfers that result to the checker.
 `Kernel.assume_empty` proves that `Var(0)` has type `Empty` in `[Empty]`.
-The [roadmap](ROADMAP.md) gives examples of both entry points.
+
+## Weakening by one assumption
+
+Prepending a type B to Γ introduces a new variable at position zero.
+`Shift(t, u)` specifies how the old term changes. It relates each literal
+to itself and `Var(n)` to `Var(n + 1)` for natural n. `Kernel.weakening`
+uses the existing `Lookup.there` rule to transport a derivation into
+`B :: Γ`. `Kernel.Shift.reflect` recovers the old derivation from the
+shifted one. Both results hold for arbitrary lists.
+
+The [public shift](kernel/typing.jh) operates on syntax alone. For
+example, `weaken(Var(0))` returns `Some(Var(1))` even if the original
+context was empty. A caller can check the result in the extended context.
+`Kernel.check_weaken` proves the connection.
+
+```text
+If length(Γ) < 2^63 - 1, then for every B, t and A,
+    check_in(Γ, t, A) = true
+      ↔  there is a u with weaken(t) = Some(u)
+         and check_in(B :: Γ, u, A) = true.
+```
+
+The length condition leaves room for one new assumption. Every accepted
+term then has a successful shift that preserves its type. The reverse
+direction prevents the new assumption from capturing a free variable.
+See the [worked example](ROADMAP.md#third-milestone--weakening).
+
+`Kernel.weaken_iff` characterizes the shift even on unchecked terms.
+`weaken(t)` returns `Some(u)` exactly when `Shift(t, u)` holds and the
+output fits in `i64`. Negative indices and `2^63 - 1` return `None`.
+Shifting `2^63 - 2` yields `2^63 - 1`. That index fits in `i64` but
+cannot name a slot in a representable slice.
 
 ## Which code did we verify?
 
@@ -58,42 +89,54 @@ The [roadmap](ROADMAP.md) gives examples of both entry points.
    imports. Additional Jihoo files under `kernel/` fail verification until
    coverage is extended.
 2. Lean's `include_str` reads the Jihoo file on every run. An elaborator
-   proposes a `Program` with ordered literal arms and a sequence of tests
-   for the variable arm. It reads both the literal answers and the order
-   of the tests from the file, independently of `Derives`.
+   proposes a `Program` with ordered literal arms, the two sequences of
+   variable tests and the shift increment. It reads the literal answers,
+   the order of the tests and the decimal constants independently of
+   `Derives` and `Shift`.
 3. `Kernel.exact_source` proves by reflexivity that rendering the program
    reproduces the entire source string. The renderer includes the enum
-   declarations, derived equality, signatures, match and empty-context
-   wrapper. A quick comparison reports unsupported edits before the kernel
-   checks the equality. The renderer builds a character list so this proof
-   avoids repeated byte-array concatenation.
+   declarations, derived equality, signatures, matches and empty-context
+   wrapper. A quick comparison reports unsupported edits. The elaborator
+   supplies `Eq.refl source` and Lean's kernel checks that `render program`
+   is definitionally equal to `source`. This avoids reducing the whole
+   rendering twice.
 4. `Kernel.run` takes the first matching literal arm. The variable pattern
    is disjoint from the literal patterns. `Kernel.evalGuards` interprets
    `&&` from left to right. After a false test it skips the remaining
    tests. Reading a missing slot produces `none`, distinct from a normal
    rejection `some false`. `Kernel.total` lets `Kernel.checkIn` extract
    the Boolean without a fallback.
-5. `Kernel.verified` combines the source equality, evaluation result and
-   equivalence with `Derives` for the public entry points. Native cases
-   exercise the compiled code on representative inputs, including the
-   smallest and largest `i64` indices.
+5. `Kernel.runWeaken` distinguishes a normal `None` result from arithmetic
+   overflow. `Kernel.weaken_total` excludes overflow for every input.
+   `Kernel.weaken_index` shows that the increment is exactly one and
+   `Kernel.weaken_i64` connects successful variable shifts to addition
+   on Lean's signed 64-bit integers.
+6. `Kernel.verified` combines source equality, evaluation, typing and
+   weakening in one theorem. The native cases also exercise both `i64`
+   boundaries, a free variable and a context whose first type changes.
 
 The supported syntax is deliberately small. Literal arms can change order
 and result. The variable arm accepts conjunctions of `i >= 0`, `i < ctx.len`
-and `ctx[i] == ty`. Even a comment or a spacing change outside the renderer
-fails the source equality. Extend the syntax and its interpretation together
-when a new rule needs more expressive code.
+and `ctx[i] == ty`. The shift supports `i >= 0` and `i < N` guards
+with a decimal bound and a decimal increment. A comment or spacing
+change outside the renderer fails the source equality. Extend syntax
+and interpretation together when a rule needs more expressive code.
 
 ## Trusted assumptions
 
 The proof relies on Lean's kernel and the source text supplied by
 `include_str`. The source interpretation assumes Jihoo's constructor
-matching, Boolean operations, derived equality on `Ty`, signed comparisons,
-zero-based indexing and [short-circuit evaluation](docs/language/syntax.md)
-have the meanings used in the model. A valid slice is modeled by a list
-in the same order, with a nonnegative length representable as `i64`.
-Lean uses mathematical integers for indices. The checker only compares
-and indexes them, with no fixed-width arithmetic to model.
+matching, `Option` constructors, derived equality on `Ty`, decimal literals,
+signed comparisons, addition, zero-based indexing and [short-circuit
+evaluation](docs/language/syntax.md) have the meanings used in the model.
+A valid slice corresponds to a list in the same order, with a nonnegative
+length representable as `i64`. The caller supplies the extended slice.
+
+The source model uses mathematical integers and checks the sum against the
+signed 64-bit range. `Kernel.index_limits` identifies both endpoints with
+Lean's `Int64` limits. Since the executed addition stays in range, the
+[checked and release modes](docs/language/from-rust.md#integers) agree on
+this operation.
 
 The driver relies on the file system and the compiler's report of module
 resolution. Compilation, runtime behavior and hardware remain trusted for
@@ -106,8 +149,8 @@ proof, any axiom dependency or a missing final audit fails verification.
 
 ## How to test the proofs
 
-In a disposable checkout, change one decision in `kernel/typing.jh` and
-keep the proof and specification fixed. Run the native and proof checks
+In a disposable checkout, make one edit to `kernel/typing.jh` and keep
+the proof and specification fixed. Run the native and proof checks
 separately.
 
 ```sh
@@ -122,22 +165,25 @@ out/dev-jihoo run --no-cache -I . tests/kernel.jh
 | Reject `False` at `Bool` | Valid literal rejected | `Kernel.complete` |
 | Delete ` && ctx[i] == ty` | `Var(0)` accepted at `Bool` in `[Empty, Bool]` | `Kernel.sound` |
 | Delete ` && i < ctx.len` | Index out of bounds | `Kernel.total` |
+| Replace `i + 1` with `i + 0` | Variable resolves to the new assumption | `Kernel.weaken_index` |
+| Delete ` && i < 9223372036854775807` | Integer overflow | `Kernel.weaken_total` |
 
 For each edit `Kernel.exact_source` must still pass. A compilation failure
 or a failed example alone leaves the experiment incomplete. Restore the
 source before the next edit and run `./verify` again at the end. The
-[kernel workflow](.github/workflows/kernel.yml) checks all four failures
-on pull requests and pushes to `main`.
+[kernel workflow](.github/workflows/kernel.yml) checks all six failures
+on pull requests and pushes to `main`. It also runs the unmodified native
+cases with `--release`.
 
 ## Feedback time
 
 On x86_64 Linux with Python 3.15.2, Lean 4.36.0 and Jihoo 0.1.0-dev, one
-clean checkout took **6.20 s** including the compiler build. Lean was
+clean checkout took **6.28 s** including the compiler build. Lean was
 already installed. With the compiler ready, five edits took a median
-of **0.80 s** from saving the file through `./verify`, including native
-execution. Each edit swapped the two bounds tests before `ctx[i] == ty`,
-changing the source while preserving the decisions. These are observations
-on one machine.
+of **0.86 s** from saving the file through `./verify`, including native
+execution. Each edit swapped the order of `i >= 0` and
+`i < 9223372036854775807` in `weaken`, changing the source while
+preserving the decisions. These are observations on one machine.
 
 ## Extending the kernel
 

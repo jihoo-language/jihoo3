@@ -27,7 +27,9 @@ jobs:
           echo "$RUNNER_TEMP/${archive%.tar.zst}/bin" >> "$GITHUB_PATH"
       - name: Check the Jihoo implementation, proofs and native cases
         run: ./verify
-      - name: Check that wrong decisions and unsafe indexing break the proofs
+      - name: Run the same cases with release arithmetic
+        run: out/dev-jihoo run --no-cache --release -I . tests/kernel.jh
+      - name: Check that incorrect decisions and unsafe operations break the proofs
         shell: bash
         run: |
           cp kernel/typing.jh "$RUNNER_TEMP/typing.jh"
@@ -54,3 +56,5 @@ jobs:
           check_mutation 's/(False, Bool) => true/(False, Bool) => false/' 'rejected False at Bool' complete
           check_mutation 's/ && ctx\[i\] == ty//' 'accepted Var(0) at Bool in [Empty, Bool]' sound
           check_mutation 's/ && i < ctx\.len//' 'index out of bounds' total
+          check_mutation 's/Var(i + 1)/Var(i + 0)/' 'weakening changed the binding' weaken_index
+          check_mutation 's/ && i < 9223372036854775807//' 'integer overflow' weaken_total

@@ -1,5 +1,41 @@
 import kernel.typing
 
+fn test_weaken() {
+    let Some(typing.Term.True) = typing.weaken(typing.Term.True) else { panic("changed True") }
+    let Some(typing.Term.False) = typing.weaken(typing.Term.False) else { panic("changed False") }
+
+    let bool_ty = typing.Ty.Bool
+    let empty = typing.Ty.Empty
+    let old = [empty, bool_ty]
+    let extended = [bool_ty, empty, bool_ty]
+    assert(!typing.check_in(extended, typing.Term.Var(0), empty), "wrong new assumption")
+    for i in 0..old.len {
+        let t = typing.Term.Var(i)
+        let Some(u) = typing.weaken(t) else { panic("lost a bound variable") }
+        assert(typing.check_in(extended, u, old[i]), "weakening changed the binding")
+        let typing.Term.Var(j) = u else { panic("lost the variable") }
+        assert(j == i + 1, "wrong shifted index")
+        for a in [bool_ty, empty] {
+            assert(
+                typing.check_in(old, t, a) == typing.check_in(extended, u, a),
+                "weakening changed a typing decision"
+            )
+        }
+    }
+
+    // Shifting syntax does not check scope. A free variable stays free.
+    let Some(free) = typing.weaken(typing.Term.Var(0)) else { panic("lost a free variable") }
+    assert(!typing.check_in([empty], free, empty), "captured a free variable")
+
+    assert(typing.weaken(typing.Term.Var(-1)).is_none(), "shifted a negative index")
+    assert(typing.weaken(typing.Term.Var(-9223372036854775808)).is_none(), "shifted i64 minimum")
+    let Some(typing.Term.Var(last)) = typing.weaken(typing.Term.Var(9223372036854775806)) else {
+        panic("rejected the last representable shift")
+    }
+    assert(last == 9223372036854775807, "wrong last index")
+    assert(typing.weaken(typing.Term.Var(last)).is_none(), "shifted i64 maximum")
+}
+
 fn main() {
     let bool_ty = typing.Ty.Bool
     let empty = typing.Ty.Empty
@@ -40,5 +76,6 @@ fn main() {
         !typing.check_in(ctx, typing.Term.Var(9223372036854775807), empty),
         "accepted i64 maximum"
     )
+    test_weaken()
     println("Kernel cases passed")
 }

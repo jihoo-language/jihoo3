@@ -1,12 +1,11 @@
 # jihoo3 roadmap
 
-**Now** · The [checker](kernel/typing.jh) decides a single typing judgment
-for Boolean literals and variables. Its [Lean proof](proofs/Typing.lean)
-covers all contexts in the source model. Run [`./verify`](verify) from
-the repository root to reproduce the result.
+**Now** · The [checker](kernel/typing.jh) handles Boolean literals and
+variables. The [Lean proof](proofs/Typing.lean) also covers weakening by
+one assumption. Run [`./verify`](verify) from the repository root.
 
-**Next** · Consider weakening by one assumption. Keep binders, reduction
-and conversion out of the next step.
+**Next** · Consider substituting one term for the first assumption. The
+current language has no binders, reduction or conversion.
 
 ## First milestone — closed terms
 
@@ -44,20 +43,39 @@ index, a strict upper bound and the requested type at that position.
 `Kernel.assume_empty` shows why the first milestone's exclusion of `Empty`
 requires a closed context.
 
-`Kernel.verified` ties the whole Jihoo source to an evaluation that always
-returns a Boolean and accepts exactly the derivable judgments. The
-[kernel workflow](.github/workflows/kernel.yml) checks that wrong decisions
-and an unsafe subscript break the proofs. See [FVDD](FVDD.md) for the
-interpretation, trusted assumptions and measured feedback time.
+## Third milestone — weakening
 
-## Next experiment — context extension
+Prepend a type to a context. The new assumption has index zero and all
+old variables move one position to the right. `typing.weaken(term)`
+performs that shift. It leaves literals unchanged and returns `None` for
+negative indices and the largest `i64`. It takes no context, so callers
+use `typing.check_in` to check scope and type.
 
-Prepending an assumption moves each existing variable one position to
-the right. Show that shifting a well-typed term accordingly preserves
-its type, and transfer the result to the public checker. Account for
-representable lengths and indices before implementing a shift on `i64`.
-Recheck the two milestones and measure the edit time before adding a
-binder.
+| Context | Candidate at `Empty` | Decision |
+| --- | --- | --- |
+| `[Empty]` | `Var(0)` | Accept |
+| `[Bool, Empty]` | `Var(0)` | Reject |
+| `[Bool, Empty]` | `Var(1)` after weakening | Accept |
+
+`Kernel.weakening` derives the structural result using `Lookup.there`.
+No typing rule was added. `Kernel.check_weaken` proves that when the
+extended length fits in `i64`, the public shift succeeds on every accepted
+term and preserves its type. Conversely, a shifted term can only pass
+a type check that the original term also passed.
+
+`Kernel.verified` connects all three operations to the entire Jihoo
+source. The [kernel workflow](.github/workflows/kernel.yml) exercises
+both arithmetic modes and checks that six deliberate errors break the
+proofs. See [FVDD](FVDD.md) for the precise claims, trusted assumptions
+and feedback time.
+
+## Next experiment — substitution at index zero
+
+Given a term of type `A` in Γ, replace `Var(0)` in a term checked in
+`A :: Γ` and decrement the remaining variable indices. Show that the
+result has the original type in Γ. First specify how to handle malformed
+indices and which assumptions are needed. Recheck weakening and the
+earlier judgments before adding a binder.
 
 ## Later questions
 

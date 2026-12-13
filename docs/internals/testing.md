@@ -65,10 +65,11 @@ tests the language server and compiler service. The workflow lists the
 exact commands to reproduce locally.
 
 The [kernel workflow](../../.github/workflows/kernel.yml) runs
-[`./verify`](../../verify) with the pinned Lean toolchain. It also
-checks that changing a literal decision, dropping the variable type
-comparison or removing the upper bound breaks the corresponding proof.
-See [FVDD](../../FVDD.md#how-to-test-the-proofs) for the expected failures.
+[`./verify`](../../verify) with the pinned Lean toolchain and repeats the
+native cases with `--release`. It checks that wrong literal decisions,
+invalid lookups, a missing index shift and an overflowing shift break
+the corresponding proofs. See [FVDD](../../FVDD.md#how-to-test-the-proofs)
+for the expected failures.
 
 ## Explicit validation before a push
 

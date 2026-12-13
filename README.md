@@ -11,9 +11,15 @@ Both literals always have type `Bool`. Negative and out-of-range indices
 are rejected.
 
 `typing.check(term, ty)` uses the empty context, where no term has type
-`Empty`. The [Lean proof](proofs/Typing.lean) covers both entry points
-for all their inputs in the source model. Binders and dependent types are
-future work.
+`Empty`. When you prepend an assumption, `typing.weaken(term)` shifts
+each variable one position to the right and leaves literals unchanged.
+For example, `Var(0)` in `[Empty]` becomes `Var(1)` in `[Bool, Empty]`.
+The function returns `None` for negative indices and the largest `i64`.
+
+The [Lean proof](proofs/Typing.lean) covers the checker and this shift
+at the source level. It proves that extending a context preserves typing
+when its new length fits in `i64`. Binders and dependent types are future
+work.
 
 [Roadmap](ROADMAP.md) · [Formal verification-driven development](FVDD.md) ·
 [Compiler documentation](docs/README.md) · [Contributor guide](AGENTS.md)
