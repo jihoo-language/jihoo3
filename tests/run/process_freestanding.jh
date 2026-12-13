@@ -1,0 +1,79 @@
+#![freestanding]
+import std.process
+import std.os
+import std.env
+
+fn main() {
+    let args = env.args()
+    if args.len() > 1 && args[1] == "lookup-env" {
+        assert(env.get("JIHOO_ENV_GET_KEY") == Some("first=second=third"), "full value")
+        assert(env.get("JIHOO_ENV_GET_EMPTY") == Some(""), "empty value")
+        assert(env.get("JIHOO_ENV_GET_KE").is_none(), "partial name")
+        assert(env.get("JIHOO_ENV_GET_KEY=first").is_none(), "equals sign in name")
+        assert(env.get("").is_none(), "empty name")
+        assert(env.get("JIHOO_ENV_GET_KEY\0").is_none(), "zero byte in name")
+        return
+    }
+
+    let r = process.run("sh", ["-c", "exit 3"]).unwrap()
+    match r {
+        Code(c) => println(c)
+        Signal(s) => println(s)
+    }
+    println(process.run("true", []).unwrap().success())
+    println(process.run("sh", ["-c", "kill -9 $$"]).unwrap().success())
+    println(process.run("no-such-program-xyz", []).is_err())
+    println(env.get("PATH").is_some())
+    println(env.get("NO_SUCH_VARIABLE_XYZ").is_none())
+    let lookup = process.run("env", [
+        "-i", "JIHOO_ENV_GET_KEY=first=second=third", "JIHOO_ENV_GET_EMPTY=", "=empty-name",
+        args[0], "lookup-env"
+    ]).unwrap()
+    assert(lookup.success(), "environment lookups")
+
+    // Capturing what a program writes.
+    let o = process.output("sh", ["-c", "echo out; echo err >&2; exit 4"]).unwrap()
+    print(o.stdout)
+    print(o.stderr)
+    match o.status {
+        Code(c) => println(c)
+        Signal(s) => println(s)
+    }
+    // More than a pipe holds, on standard error first: both streams are
+    // read at once.
+    let big = process.output("sh", ["-c", "head -c 300000 /dev/zero >&2; head -c 200000 /dev/zero"]).unwrap()
+    println(big.stderr.len())
+    println(big.stdout.len())
+    println(big.status.success())
+    // Standard input is empty.
+    let cat = process.output("cat", []).unwrap()
+    println(cat.stdout.len())
+    println(process.output("no-such-program-xyz", []).is_err())
+
+    // Errors are error numbers: one for a name not in `PATH`, and the
+    // child's `execve` failure, reported to this process.
+    println(process.run("no-such-program-xyz", []).err().unwrap())
+    println(process.run("/no/such/dir/program", []).err().unwrap() == os.Error.NotFound)
+    println(process.output("/", []).err().unwrap())
+    println(process.run("a\0b", []).err().unwrap() == os.Error.InvalidInput)
+    println(process.run("true", ["a\0b"]).err().unwrap() == os.Error.InvalidInput)
+}
+//> 3
+//> true
+//> false
+//> true
+//> true
+//> true
+//> out
+//> err
+//> 4
+//> 300000
+//> 200000
+//> true
+//> 0
+//> true
+//> No such file or directory (os error 2)
+//> true
+//> Permission denied (os error 13)
+//> true
+//> true

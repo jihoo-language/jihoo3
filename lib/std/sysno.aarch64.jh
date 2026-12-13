@@ -1,0 +1,37 @@
+// Linux system call numbers on aarch64.
+
+pub const READ: i64 = 63
+pub const WRITE: i64 = 64
+pub const CLOSE: i64 = 57
+pub const MMAP: i64 = 222
+pub const MREMAP: i64 = 216
+pub const MUNMAP: i64 = 215
+pub const OPENAT: i64 = 56
+pub const EXIT_GROUP: i64 = 94
+pub const CLONE: i64 = 220
+pub const EXECVE: i64 = 221
+pub const WAIT4: i64 = 260
+pub const FACCESSAT: i64 = 48
+pub const PIPE2: i64 = 59
+pub const DUP3: i64 = 24
+pub const PPOLL: i64 = 73
+pub const GETDENTS64: i64 = 61
+pub const UNLINKAT: i64 = 35
+pub const MKDIRAT: i64 = 34
+pub const RENAMEAT: i64 = 38
+pub const READLINKAT: i64 = 78
+pub const GETCWD: i64 = 17
+pub const FCHMOD: i64 = 52
+pub const STATX: i64 = 291
+pub const GETEUID: i64 = 175
+pub const GETRANDOM: i64 = 278
+pub const CLOCK_GETTIME: i64 = 113
+pub const GETRUSAGE: i64 = 165
+pub const RT_SIGACTION: i64 = 134
+pub const KILL: i64 = 129
+pub const GETPID: i64 = 172
+pub const FUTEX: i64 = 98
+pub const MPROTECT: i64 = 226
+pub const EXIT: i64 = 93
+pub const SCHED_GETAFFINITY: i64 = 123
+pub const FCNTL: i64 = 25

@@ -1,0 +1,161 @@
+// Extra operating system services used by the compiler on Linux.
+
+import std.env
+import std.fs
+import std.os as file
+import os_shared as shared
+import std.sysno
+
+pub const AT_FDCWD: i64 = -100
+
+// An embedded zero would make the system open a different file.
+pub fn c_path(path: str) -> Option(String) {
+    if path.contains("\0") { return None }
+    Some(path + "\0")
+}
+
+pub fn exists(path: str) -> bool {
+    let Some(name) = c_path(path) else { return false }
+    unsafe { syscall(sysno.FACCESSAT, AT_FDCWD, name.as_str().ptr, 0) == 0 }
+}
+
+fn read_link(path: str, inout buf: [u8; 4096]) -> i64 {
+    let Some(name) = c_path(path) else { return -2 }
+    unsafe { syscall(sysno.READLINKAT, AT_FDCWD, name.as_str().ptr, &buf[0], buf[..].len) }
+}
+
+// Resolve a path one component at a time. In particular, follow a symlink
+// before applying any following `..`. This also works without /proc.
+pub fn canonical(path: str) -> Option(String) {
+    // Check the original path, including trailing slashes and components
+    // before `..` which must name directories.
+    if !exists(path) { return None }
+    var buf = [0 as u8; 4096]
+    var resolved = String.from("/")
+    if !path.starts_with("/") {
+        let n = unsafe { syscall(sysno.GETCWD, &buf[0], buf[..].len) }
+        // The count includes the zero terminator.
+        if n < 2 || buf[0] != '/' { return None }
+        resolved = String.from(unsafe { make_str(&buf[0], n - 1) })
+    }
+    var pending = path.to_string()
+    var links = 0
+    var i = 0
+    while i < pending.len() {
+        let s = pending.as_str()
+        var end = i
+        while end < s.len && s[end] != '/' { end += 1 }
+        let component = s[i..end]
+        i = end + 1
+        if component.is_empty() || component == "." { continue }
+        if component == ".." {
+            resolved = parent(resolved.as_str()).to_string()
+            continue
+        }
+        let next = join(resolved.as_str(), component)
+        let n = read_link(next.as_str(), &buf)
+        if n == -22 {
+            // EINVAL means the component exists and is not a symbolic link.
+            resolved = next
+            continue
+        }
+        if n <= 0 || n >= buf[..].len || links == 40 { return None }
+        links += 1
+        let dest = unsafe { make_str(&buf[0], n) }
+        if dest.starts_with("/") { resolved = String.from("/") }
+        pending = dest + s[end..]
+        i = 0
+    }
+    Some(resolved)
+}
+
+pub fn current_exe() -> Option(String) {
+    var buf = [0 as u8; 4096]
+    let n = read_link("/proc/self/exe", &buf)
+    if n <= 0 || n >= buf[..].len { return None }
+    Some(String.from(unsafe { make_str(&buf[0], n) }))
+}
+
+pub fn read_file(path: str) -> Result(String, String) { shared.read_file(65536, path) }
+pub fn parent(path: str) -> str { shared.parent(path) }
+pub fn join(dir: str, rel: str) -> String { shared.join(dir, rel) }
+
+pub fn pid() -> i32 {
+    unsafe { syscall(sysno.GETPID) as i32 }
+}
+
+pub fn exit_child() -> never {
+    unsafe { syscall(sysno.EXIT_GROUP, 0) }
+    trap()
+}
+
+pub fn cancel_child(pid: i32) {
+    unsafe { syscall(sysno.KILL, pid, 9) }
+}
+
+pub fn remove(path: str) {
+    fs.remove_file(path)
+}
+
+// Where temporary files go: `TMPDIR`, else `/tmp` (as Rust's
+// `env::temp_dir`).
+pub fn temp_dir() -> String {
+    match env.get("TMPDIR") {
+        Some(d) => String.from(d)
+        None => String.from("/tmp")
+    }
+}
+
+fn random_bytes() -> Result([u8; 8], file.Error) {
+    var random = [0 as u8; 8]
+    var done = 0
+    while done < random[..].len {
+        let n = unsafe { syscall(sysno.GETRANDOM, &random[done], random[..].len - done, 0) }
+        if n == -4 { continue }
+        if n < 0 { return Err(file.Error.from_code((0 - n) as i32)) }
+        if n == 0 { return Err(Io) }
+        done += n
+    }
+    Ok(random)
+}
+
+pub fn make_temp_dir(parent: str, prefix: str) -> Result(String, String) {
+    shared.make_temp_dir(parent, prefix, random_bytes)
+}
+
+#[test]
+fn canonical_paths() {
+    let cwd = canonical(".").unwrap()
+    assert(cwd.starts_with("/"), "absolute directory")
+    assert(canonical("././/") == Some(cwd.clone()), "redundant separators")
+    assert(canonical("/../../").unwrap() == "/", "the root has no parent")
+    assert(canonical(".\0tail").is_none() && canonical("").is_none(), "invalid paths")
+    // Linux exposes the running program through both a relative symbolic
+    // link (/proc/self) and an absolute one (exe).
+    match current_exe() {
+        Some(path) => {
+            let real = canonical(path.as_str()).unwrap()
+            assert(canonical("/proc/self/exe").unwrap() == real, "follow symbolic links")
+        }
+        None => {}
+    }
+}
+
+#[test]
+fn temporary_files() {
+    let root = make_temp_dir(temp_dir().as_str(), "jihoo-os-").unwrap()
+    let a = make_temp_dir(root.as_str(), "a-").unwrap()
+    let b = make_temp_dir(root.as_str(), "a-").unwrap()
+    assert(a != b && exists(a.as_str()) && exists(b.as_str()), "unique directories")
+    let src = join(a.as_str(), "source.jh")
+    let contents = "ab\0c".repeat(17000)
+    fs.write_file(src.as_str(), contents.as_str()).unwrap()
+    assert(read_file(src.as_str()).unwrap() == contents, "several reads")
+    assert(canonical((src.as_str() + "/..").as_str()).is_none(), "not a directory")
+    assert(make_temp_dir(src.as_str(), "bad-").is_err(), "invalid parent")
+    remove(src.as_str())
+    assert(read_file(src.as_str()) == Err(file.Error.NotFound.to_string()), "missing source")
+    fs.remove_dir(a.as_str()).unwrap()
+    fs.remove_dir(b.as_str()).unwrap()
+    fs.remove_dir(root.as_str()).unwrap()
+}

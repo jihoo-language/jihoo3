@@ -1,0 +1,245 @@
+// A foreground compiler service. Each line is a JSON array of arguments.
+// Reading requests from a file uses the same protocol as a live stdin pipe.
+// Jobs only compile. The runner starts test programs outside this process.
+import std.env
+import std.fs
+import std.io
+import std.mem
+import jihoo.json
+import check
+import diag
+import interp
+import load
+import mir
+import sema
+import target
+import timing
+import tinyasm_backend
+
+type Link = fn(inout Option(mir.Program), diag.Sources, str, str, str) -> Result((), String)
+
+struct Request {
+    command: String
+    path: String
+    output: String
+    opt: String
+    tgt: target.Target
+    checked: bool
+    json_errors: bool
+    library: bool
+    no_prelude: bool
+    freestanding: bool
+    search: Vec(String)
+}
+
+fn request(line: str) -> Option(Request) {
+    let Some(json.Json.Arr(args)) = json.parse(line) else { return None }
+    if args.len() < 2 { return None }
+    var words = Vec(str).new()
+    for arg in args {
+        let json.Json.Str(word) = arg else { return None }
+        if word.is_empty() || word.as_str().contains("\0") { return None }
+        words.push(word.as_str())
+    }
+    let cmd = words[0]
+    if cmd != "check" && cmd != "emit-mir" && cmd != "emit-obj" && cmd != "build" { return None }
+    var r = Request {
+        command: cmd.to_string(),
+        path: String.new(),
+        output: String.new(),
+        opt: "-O2".to_string(),
+        tgt: target.Target.host(),
+        checked: true,
+        json_errors: false,
+        library: false,
+        no_prelude: false,
+        freestanding: false,
+        search: Vec(String).new()
+    }
+    var i = 1
+    while i < words.len() {
+        let arg = words[i]
+        i += 1
+        match arg {
+            "-I" | "-o" | "--target" => {
+                if i == words.len() { return None }
+                if arg == "-I" { r.search.push(words[i].to_string()) }
+                else if arg == "--target" { r.tgt = target.Target.parse(words[i])? }
+                else { r.output = words[i].to_string() }
+                i += 1
+            }
+            "-O0" | "-O1" | "-O2" | "-O3" => r.opt = arg.to_string()
+            "--error-format=json" => r.json_errors = true
+            "--error-format=text" => r.json_errors = false
+            "--lib" => r.library = true
+            "--release" => r.checked = false
+            "--no-prelude" => r.no_prelude = true
+            "--freestanding" => r.freestanding = true
+            _ => {
+                if !r.path.is_empty() || arg.starts_with("-") || !arg.ends_with(".jh") {
+                    return None
+                }
+                r.path = arg.to_string()
+            }
+        }
+    }
+    if r.path.is_empty() || ((cmd == "build" || cmd == "emit-obj") == r.output.is_empty()) ||
+        (cmd == "build" && r.library) || r.tgt.wasm() { return None }
+    Some(r)
+}
+
+// Module IDs, signatures and layouts are local to a whole program. Reuse
+// a checked program or a semantic diagnostic only when all inputs agree.
+// Render diagnostics afresh in the requested format. Consume the single
+// retained program on code generation, which can mutate its MIR.
+struct Checked {
+    key: Vec(String)
+    result: Result(mir.Program, diag.Diag)
+}
+
+struct Service {
+    session: load.Session
+    previous: Option(Checked)
+    workers: i64
+    mir_hit: bool
+    diagnostic_hit: bool
+}
+
+fn failure(r: Request, kind: diag.Kind, msg: str) -> String {
+    if r.json_errors {
+        return diag.Sources.new().render_json(diag.Diag.failure(kind, None, msg)) + "\n"
+    }
+    "error: " + msg + "\n"
+}
+
+fn diagnostic(r: Request, sources: diag.Sources, d: diag.Diag) -> String {
+    if sources.files.is_empty() { return failure(r, diag.Kind.Io, d.msg.as_str()) }
+    if r.json_errors { return sources.render_json(d) + "\n" }
+    sources.render(d) + "\n"
+}
+
+impl Service {
+    fn check_program(
+        inout self, r: Request, a: load.Ast, key: Vec(String), raw: bool
+    ) -> Result(mir.Program, diag.Diag) {
+        match mem.replace(&self.previous, None) {
+            Some(old) => if !raw && old.key == key {
+                self.mir_hit = old.result.is_ok()
+                self.diagnostic_hit = !self.mir_hit
+                match old { Checked { result, .. } => return result }
+            }
+            None => {}
+        }
+        var evaluations = Vec(interp.Report).new()
+        var p = sema.compile(a, r.tgt, r.checked, r.library, target.Codegen.default(),
+            false, self.workers, &evaluations)?
+        if !raw {
+            var timer = timing.Timer.start()
+            check.program(&p, self.workers, &timer)?
+        }
+        Ok(p)
+    }
+
+    fn compile(inout self, r: Request, link: Link) -> Result(String, String) {
+        var sources = diag.Sources.new()
+        let path = r.path.as_str()
+        let loaded = self.session.read(path, load.default_search(r.search), r.tgt.name(),
+            &sources, r.no_prelude, r.freestanding)
+        let a = match loaded {
+            Ok(a) => a
+            Err(d) => return Err(diagnostic(r, sources, d))
+        }
+        let raw = r.command == "emit-mir" && env.get("JIHOO_NO_ELAB").is_some()
+        let text = r.command == "check" || r.command == "emit-mir"
+        let key = if !raw && (text || self.previous.is_some()) {
+            load.identity(a, sources, r.tgt, r.checked, r.library)
+        }
+        else {
+            Vec(String).new()
+        }
+        let checked = self.check_program(r, a, key, raw)
+        self.session.release(a, sources)
+        var prog = match checked {
+            Ok(p) => p
+            Err(d) => {
+                let error = diagnostic(r, sources, d)
+                if text && !raw { self.previous = Some(Checked { key, result: Err(d) }) }
+                return Err(error)
+            }
+        }
+        var out = String.new()
+        if text {
+            if r.command == "emit-mir" {
+                for f in prog.fns { out.push_str(mir.show_function(prog, f).as_str()) }
+            }
+            if !raw { self.previous = Some(Checked { key, result: Ok(prog) }) }
+            return Ok(out)
+        }
+        let output = r.output.as_str()
+        if r.command == "emit-obj" {
+            let bytes = match tinyasm_backend.object(
+                &prog,
+                sources,
+                path,
+                false,
+                r.opt != "-O0",
+                false
+            ) {
+                Ok(data) => data
+                Err(e) => return Err(failure(r, diag.Kind.Backend, e.as_str()))
+            }
+            match fs.write_bytes(output, bytes.as_slice()) {
+                Ok(_) => {}
+                Err(e) => return Err(failure(r, diag.Kind.Backend,
+                    ("cannot write " + output + ": " + e.to_string().as_str()).as_str()))
+            }
+        } else {
+            var pending = Some(prog)
+            match link(&pending, sources, path, output, r.opt.as_str()) {
+                Ok(_) => {}
+                Err(e) => return Err(failure(r, diag.Kind.Backend, e.as_str()))
+            }
+        }
+        Ok(out)
+    }
+
+    fn respond(inout self, line: str, link: Link) {
+        self.mir_hit = false
+        self.diagnostic_hit = false
+        self.session.reused = 0
+        let (status, out, err) = match request(line) {
+            Some(r) => match self.compile(r, link) {
+                Ok(out) => (0, out, String.new())
+                Err(e) => (1, String.new(), e)
+            }
+            None => (2, String.new(), String.from("error: unsupported daemon request\n"))
+        }
+        println(json.obj().with("status", json.int(status)).with("stdout", json.Json.Str(out))
+            .with("stderr", json.Json.Str(err)).with("reused", json.int(self.session.reused))
+            .with("mir_hit", json.Json.Bool(self.mir_hit))
+            .with("diagnostic_hit", json.Json.Bool(self.diagnostic_hit)).to_text())
+    }
+}
+
+pub fn serve(paths: [str], workers: i64, link: Link) -> Result((), String) {
+    var s = Service {
+        session: load.Session.new(),
+        previous: None,
+        workers,
+        mir_hit: false,
+        diagnostic_hit: false
+    }
+    let lines = if paths.len == 0 { io.stdin_lines() } else {
+        match io.BufReader.open(paths[0]) {
+            Ok(reader) => reader.lines()
+            Err(e) => return Err(e.to_string())
+        }
+    }
+    for line in lines {
+        match line {
+            Ok(text) => s.respond(text.as_str(), link)
+            Err(e) => return Err(e.to_string())
+        }
+    }
+    Ok(())
+}

@@ -1,0 +1,248 @@
+// Private, content-addressed entries. A complete entry becomes visible by
+// rename, and the reader checks its size and digest before decoding it.
+import std.env
+import std.fs
+import std.os as file
+import std.sha256
+import std.sys
+import std.sysno
+import os
+
+const AT_SYMLINK_NOFOLLOW: i64 = 0x100
+const ENOENT: i64 = 2
+const EEXIST: i64 = 17
+
+pub struct Config {
+    root: String
+}
+
+impl Config {
+    pub fn from_env(disabled: bool) -> Config {
+        var root = String.new()
+        if !disabled {
+            match env.get("JIHOO_CACHE_DIR") {
+                Some(path) => if path.len > 0 && make_dir(path) { root = path.to_string() }
+                None => {}
+            }
+        }
+        Config { root }
+    }
+
+    pub fn enabled(self) -> bool { self.root.len() > 0 }
+
+    fn directory(self, kind: str) -> String { os.join(self.root.as_str(), kind) }
+
+    pub fn read(self, kind: str, key: str, limit: i64) -> Option(Vec(u8)) {
+        let dir = self.directory(kind)
+        let path = os.join(dir.as_str(), key)
+        let stored = read_bounded(path.as_str(), limit + 32)?
+        if stored.len() < 32 { return None }
+        let data = stored.as_slice()
+        if !equal(data[..32], checksum(key, data[32..])[..]) { return None }
+        Some(data[32..].to_vec())
+    }
+
+    pub fn write(self, kind: str, key: str, data: [u8]) {
+        let dir = self.directory(kind)
+        if !make_dir(dir.as_str()) { return }
+        let Some(stage) = Stage.new(dir.as_str()) else { return }
+        let path = os.join(dir.as_str(), key)
+        let hash = checksum(key, data)
+        let Ok(opened) = file.File.open_with(stage.file.as_str(), file.WRITE | file.CREATE |
+            file.EXCLUSIVE, 0o600) else { return }
+        var out = opened
+        if out.write_all(hash[..]).is_ok() && out.write_all(data).is_ok() {
+            drop(out)
+            stage.commit(path.as_str())
+        }
+    }
+}
+
+fn checksum(key: str, payload: [u8]) -> [u8; 32] {
+    var h = sha256.Sha256.new()
+    h.field("jihoo cache entry v1".as_bytes())
+    h.field(key.as_bytes())
+    h.field(payload)
+    h.finish()
+}
+
+fn make_dir(path: str) -> bool {
+    if path.contains("\0") { return false }
+    let r = sys.mkdir_raw(path, 0o700)
+    r == 0 || r == -EEXIST
+}
+
+struct Stage {
+    dir: String
+    file: String
+}
+
+impl Stage {
+    fn new(parent: str) -> Option(Stage) {
+        let dir = os.make_temp_dir(parent, ".jihoo-").ok()?
+        let file = os.join(dir.as_str(), "data")
+        Some(Stage { dir, file })
+    }
+
+    fn commit(self, path: str) -> bool {
+        let Some(from) = os.c_path(self.file.as_str()) else { return false }
+        let Some(to) = os.c_path(path) else { return false }
+        unsafe {
+            syscall(sysno.RENAMEAT, os.AT_FDCWD, from.as_str().ptr, os.AT_FDCWD, to.as_str().ptr) ==
+                0
+        }
+    }
+}
+
+impl Drop for Stage {
+    fn drop(inout self) {
+        fs.remove_file(self.file.as_str())
+        fs.remove_dir(self.dir.as_str())
+    }
+}
+
+pub fn materialize(path: str, bytes: [u8]) -> bool {
+    let Some(stage) = Stage.new(os.parent(path)) else { return false }
+    let Ok(opened) = file.File.create(stage.file.as_str()) else { return false }
+    var out = opened
+    if out.write_all(bytes).is_err() { return false }
+    var data = [0 as u64; 32]
+    let r = stat(path, AT_SYMLINK_NOFOLLOW, &data)
+    if r == 0 {
+        // Replacing an existing output retains its permissions. Reject
+        // special files and aliases just as at the first lookup.
+        if !replaceable(path, data) { return false }
+        let mode = (data[3] >> 32) as u32 & 0o777
+        if unsafe { syscall(sysno.FCHMOD, out.fd(), mode) } != 0 { return false }
+    } else if r != -ENOENT { return false }
+    drop(out)
+    stage.commit(path)
+}
+
+pub fn materialize_executable(path: str, bytes: [u8]) -> bool {
+    if !ordinary_output(path) { return false }
+    let Some(stage) = Stage.new(os.parent(path)) else { return false }
+    let Ok(opened) = file.File.open_with(
+        stage.file.as_str(), file.WRITE | file.CREATE | file.EXCLUSIVE, 0o777
+    ) else { return false }
+    var out = opened
+    if out.write_all(bytes).is_err() { return false }
+    drop(out)
+    stage.commit(path)
+}
+
+pub fn read_bounded(path: str, limit: i64) -> Option(Vec(u8)) {
+    if limit < 0 { return None }
+    let opened = file.File.open_with(path, file.READ | file.NONBLOCK | 0x20000, 0).ok()?
+    var f = opened
+    var data = Vec(u8).new()
+    loop {
+        let n = f.read(&data, min(65536, limit + 1 - data.len())).ok()?
+        if data.len() > limit { return None }
+        if n == 0 { return Some(data) }
+    }
+}
+
+pub fn equal(a: [u8], b: [u8]) -> bool {
+    a == b
+}
+
+// Linux statx has the same 256-byte layout on both hosts. Use the fields
+// through dev_minor (offset 140). Each timestamp is seconds and nanoseconds.
+// Return a negative error number, including EINVAL for an embedded zero.
+fn stat(path: str, flags: i64, inout data: [u64; 32]) -> i64 {
+    let Some(name) = os.c_path(path) else { return -22 }
+    unsafe { syscall(sysno.STATX, os.AT_FDCWD, name.as_str().ptr, flags, 0x7ff, &data[0]) }
+}
+
+pub fn ordinary_output(path: str) -> bool {
+    var data = [0 as u64; 32]
+    let r = stat(path, AT_SYMLINK_NOFOLLOW, &data)
+    if r != 0 { return r == -ENOENT }
+    replaceable(path, data)
+}
+
+fn replaceable(path: str, data: [u64; 32]) -> bool {
+    let mode = ((data[3] >> 32) & 0xffff) as u32
+    let links = data[2] as u32
+    let uid = (data[2] >> 32) as u32
+    let Some(name) = os.c_path(path) else { return false }
+    (mode & 0xfe00) == 0x8000 && links == 1 && unsafe {
+        uid as i64 == syscall(sysno.GETEUID) &&
+            syscall(sysno.FACCESSAT, os.AT_FDCWD, name.as_str().ptr, 2) == 0
+    }
+}
+
+pub fn library_identity(path: str) -> Option(String) {
+    if !path.contains("/") { return None }
+    let real = os.canonical(path)?
+    file_identity(real.as_str(), real.as_str())
+}
+
+// Stat the running image, even if a new compiler has replaced its path.
+pub fn compiler_identity() -> Option(String) {
+    file_identity("/proc/self/exe", os.current_exe()?.as_str())
+}
+
+fn file_identity(path: str, real: str) -> Option(String) {
+    var data = [0 as u64; 32]
+    if stat(path, 0, &data) != 0 || (data[0] & 0x3c1) != 0x3c1 ||
+        ((data[3] >> 32) & 0xf000) != 0x8000 { return None }
+    var h = sha256.Sha256.new()
+    h.field(real.as_bytes())
+    for name in ["LD_LIBRARY_PATH", "LD_PRELOAD", "LD_AUDIT"] {
+        h.field(env.get(name).unwrap_or("").as_bytes())
+    }
+    for i in [4, 5, 12, 13, 14, 15, 17] {
+        h.field(data[i].to_string().as_str().as_bytes())
+    }
+    Some(sha256.hex(h.finish()[..]))
+}
+
+pub struct Writer {
+    pub bytes: Vec(u8)
+}
+
+impl Writer {
+    pub fn new() -> Writer { Writer { bytes: Vec(u8).new() } }
+
+    pub fn byte(inout self, x: u8) { self.bytes.push(x) }
+
+    pub fn number(inout self, x: i64) {
+        for i in 0..8 { self.byte((x as u64 >> (i * 8)) as u8) }
+    }
+
+    pub fn blob(inout self, x: [u8]) {
+        self.number(x.len)
+        self.bytes.extend_from_slice(x)
+    }
+}
+
+#[view]
+pub struct Reader {
+    bytes: [u8]
+    at: i64
+}
+
+impl Reader {
+    pub fn new(bytes: [u8]) -> Reader { Reader { bytes, at: 0 } }
+
+    pub fn done(self) -> bool { self.at == self.bytes.len }
+
+    pub fn available(self) -> i64 { self.bytes.len - self.at }
+
+    pub fn number(inout self) -> Option(i64) {
+        if self.available() < 8 { return None }
+        var n: u64 = 0
+        for i in 0..8 { n |= self.bytes[self.at + i] as u64 << (i * 8) }
+        self.at += 8
+        Some(n as i64)
+    }
+
+    pub fn take(inout self, n: i64) -> Option(i64) {
+        if n < 0 || n > self.available() { return None }
+        let at = self.at
+        self.at += n
+        Some(at)
+    }
+}

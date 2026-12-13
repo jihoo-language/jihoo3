@@ -1,0 +1,9 @@
+// A closure that runs on many threads at once cannot change what it captures.
+// error: so the closure cannot change what it captures or capture a closure
+import std.thread
+
+fn main() {
+    var total = 0
+    thread.each(0, 10, fn(i) { total += i })
+    println(total)
+}

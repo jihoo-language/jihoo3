@@ -1,0 +1,43 @@
+// Text the standard library cannot make yet.
+
+import std.float
+
+// A float as Rust's `Display` writes it: the shortest digits that read back
+// as the same value, in plain notation (`1e300` is a 1 and 300 zeros,
+// `2.0` is `2`).
+pub fn push_f64(inout out: String, f: f64) {
+    let parts = float.parts_f64(f)
+    if float.special(&out, parts) { return }
+    if parts.negative { out.push('-') }
+    if parts.f == 0 {
+        out.push('0')
+    } else {
+        float.write_positional(&out, float.shortest(parts), false)
+    }
+}
+
+// `t` with each `{}` replaced by the next argument, as Rust's `format!`
+// with plain `{}` (the code generator writes many lines this way).
+pub fn f(t: str, args: [str]) -> String {
+    var out = String.new()
+    var k = 0
+    var i = 0
+    while i < t.len {
+        if t[i] == '{' && i + 1 < t.len && t[i + 1] == '}' {
+            out.push_str(args[k])
+            k += 1
+            i += 2
+        } else {
+            out.push(t[i])
+            i += 1
+        }
+    }
+    out
+}
+
+// A number as text.
+pub fn n(v: i128) -> String {
+    var s = String.new()
+    v.show(&s)
+    s
+}

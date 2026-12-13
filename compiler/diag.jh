@@ -1,0 +1,336 @@
+// Source positions and error messages.
+
+import jihoo.json as wire
+
+pub struct Span {
+    pub file: u32
+    pub lo: u32
+    pub hi: u32
+}
+
+impl Span {
+    pub fn new(file: u32, lo: i64, hi: i64) -> Span {
+        Span { file: file, lo: lo as u32, hi: hi as u32 }
+    }
+
+    // No place in any source.
+    pub fn nowhere() -> Span {
+        Span { file: 0xffffffff, lo: 0, hi: 0 }
+    }
+
+    pub fn to(self, other: Span) -> Span {
+        if self.file != other.file {
+            return self
+        }
+        Span { file: self.file, lo: min(self.lo, other.lo), hi: max(self.hi, other.hi) }
+    }
+}
+
+// A further line of an error: where the instance came from, a hint.
+pub struct Note {
+    pub span: Option(Span)
+    pub msg: String
+}
+
+// What failed: the program's source, or the command around it.
+pub enum Kind {
+    Source
+    Usage
+    Io
+    Backend
+    Format
+}
+
+impl Kind {
+    pub fn name(self) -> str {
+        match self {
+            Source => "source"
+            Usage => "usage"
+            Io => "io"
+            Backend => "backend"
+            Format => "format"
+        }
+    }
+}
+
+pub struct Diag {
+    pub span: Span
+    pub msg: String
+    pub notes: Vec(Note)
+    // Further errors of the same run, reported after this one.
+    pub more: Vec(Diag)
+    pub kind: Kind
+}
+
+// At most this many errors are shown.
+pub const MAX_ERRORS: i64 = 20
+
+impl Diag {
+    pub fn new(span: Span, msg: str) -> Diag {
+        Diag {
+            span: span,
+            msg: msg.to_string(),
+            notes: Vec(Note).new(),
+            more: Vec(Diag).new(),
+            kind: Source
+        }
+    }
+
+    // A failure outside the program's source, at `span` if it has one.
+    pub fn failure(kind: Kind, span: Option(Span), msg: str) -> Diag {
+        var d = Diag.new(match span {
+            Some(sp) => sp
+            None => Span.nowhere()
+        }, msg)
+        d.kind = kind
+        d
+    }
+
+    // The first of several errors, carrying the others, in source order.
+    pub fn several(sink errors: Vec(Diag)) -> Diag {
+        var errors = errors
+        sort_by(&errors, fn(a, b) {
+            a.span.file < b.span.file || (a.span.file == b.span.file && a.span.lo < b.span.lo)
+        })
+        var first: Option(Diag) = None
+        var rest = Vec(Diag).new()
+        for d in errors.into_iter() {
+            match first {
+                Some(_) => rest.push(d)
+                None => first = Some(d)
+            }
+        }
+        var d = first.expect("no errors")
+        d.more = rest
+        d
+    }
+
+    pub fn note(sink self, span: Option(Span), msg: str) -> Diag {
+        var d = self
+        d.notes.push(Note { span: span, msg: msg.to_string() })
+        d
+    }
+}
+
+pub struct SourceFile {
+    pub path: String
+    pub text: String
+}
+
+pub struct Sources {
+    pub files: Vec(SourceFile)
+}
+
+impl Sources {
+    pub fn new() -> Sources {
+        Sources { files: Vec(SourceFile).new() }
+    }
+
+    pub fn add(inout self, sink path: String, sink text: String) -> u32 {
+        self.files.push(SourceFile { path: path, text: text })
+        (self.files.len() - 1) as u32
+    }
+
+    // 1-based line and column of a span's start.
+    pub fn line_col(self, span: Span) -> (i64, i64) {
+        if span.file as i64 >= self.files.len() {
+            return (0, 0)
+        }
+        let text = self.files[span.file as i64].text.as_str()
+        let lo = min(span.lo as i64, text.len)
+        var line = 1
+        var col = 1
+        for b in text[0..lo] {
+            if b == '\n' {
+                line += 1
+                col = 1
+            } else {
+                col += 1
+            }
+        }
+        (line, col)
+    }
+
+    pub fn where_(self, span: Span) -> String {
+        let lc = self.line_col(span)
+        var s = String.new()
+        if span.file as i64 >= self.files.len() {
+            s.push_str("?")
+        } else {
+            s.push_str(self.files[span.file as i64].path.as_str())
+        }
+        s.push_str(":")
+        lc.0.show(&s)
+        s.push_str(":")
+        lc.1.show(&s)
+        s
+    }
+
+    // An error, its notes, and the errors after it.
+    pub fn render(self, d: Diag) -> String {
+        var s = String.new()
+        self.render_one(&s, d)
+        let n = d.more.len() + 1
+        var shown = 1
+        for m in d.more {
+            if shown == MAX_ERRORS {
+                break
+            }
+            s.push_str("\n\n")
+            self.render_one(&s, m)
+            shown += 1
+        }
+        if n > 1 {
+            s.push_str("\n\n")
+            n.show(&s)
+            s.push_str(" errors")
+            if n > shown {
+                s.push_str(" (the first ")
+                shown.show(&s)
+                s.push_str(" shown)")
+            }
+        }
+        s
+    }
+
+    // One JSON document, using the same errors, order and limit as render.
+    pub fn render_json(self, d: Diag) -> String {
+        var s = String.from("{\"version\":1,\"diagnostics\":[")
+        self.json_one(&s, d)
+        var shown = 1
+        for m in d.more {
+            if shown == MAX_ERRORS { break }
+            s.push(',')
+            self.json_one(&s, m)
+            shown += 1
+        }
+        s.push_str("],\"error_count\":")
+        (d.more.len() + 1).show(&s)
+        s.push_str(",\"truncated\":")
+        (shown < d.more.len() + 1).show(&s)
+        s.push('}')
+        s
+    }
+
+    fn json_one(self, inout s: String, d: Diag) {
+        s.push_str("{\"severity\":\"error\",\"kind\":")
+        json_string(&s, d.kind.name())
+        s.push_str(",\"message\":")
+        json_string(&s, d.msg.as_str())
+        s.push_str(",\"span\":")
+        self.json_span(&s, d.span)
+        s.push_str(",\"notes\":[")
+        for i, n in d.notes {
+            if i > 0 { s.push(',') }
+            s.push_str("{\"message\":")
+            json_string(&s, n.msg.as_str())
+            s.push_str(",\"span\":")
+            match n.span {
+                Some(sp) => self.json_span(&s, sp)
+                None => s.push_str("null")
+            }
+            s.push('}')
+        }
+        s.push_str("]}")
+    }
+
+    pub fn json_span(self, inout s: String, span: Span) {
+        if span.file as i64 >= self.files.len() {
+            s.push_str("null")
+            return
+        }
+        let file = self.files[span.file as i64]
+        let lo = min(span.lo as i64, file.text.len())
+        let hi = max(lo, min(span.hi as i64, file.text.len()))
+        s.push_str("{\"file\":")
+        json_string(&s, file.path.as_str())
+        s.push_str(",\"start\":")
+        self.json_position(&s, span.file, lo)
+        s.push_str(",\"end\":")
+        self.json_position(&s, span.file, hi)
+        s.push('}')
+    }
+
+    fn json_position(self, inout s: String, file: u32, offset: i64) {
+        let lc = self.line_col(Span.new(file, offset, offset))
+        s.push_str("{\"byte\":")
+        offset.show(&s)
+        s.push_str(",\"line\":")
+        lc.0.show(&s)
+        s.push_str(",\"column\":")
+        lc.1.show(&s)
+        s.push('}')
+    }
+
+    fn render_one(self, inout s: String, d: Diag) {
+        s.push_str("error: ")
+        if (d.span.file as i64) < self.files.len() {
+            s.push_str(self.where_(d.span).as_str())
+            s.push_str(": ")
+        }
+        s.push_str(d.msg.as_str())
+        self.snippet(&s, d.span)
+        for n in d.notes {
+            match n.span {
+                Some(sp) => {
+                    s.push_str("\nnote: ")
+                    s.push_str(self.where_(sp).as_str())
+                    s.push_str(": ")
+                    s.push_str(n.msg.as_str())
+                    self.snippet(&s, sp)
+                }
+                None => {
+                    s.push_str("\nnote: ")
+                    s.push_str(n.msg.as_str())
+                }
+            }
+        }
+    }
+
+    // The span's line, with `^` under the span.
+    fn snippet(self, inout s: String, span: Span) {
+        if span.file as i64 >= self.files.len() {
+            return
+        }
+        let text = self.files[span.file as i64].text.as_str()
+        let lo = min(span.lo as i64, text.len)
+        var ls = lo
+        while ls > 0 && text[ls - 1] != '\n' {
+            ls -= 1
+        }
+        var le = lo
+        while le < text.len && text[le] != '\n' {
+            le += 1
+        }
+        let width = max(min(span.hi as i64, le), lo + 1) - lo
+        s.push_str("\n    ")
+        push_lossy(&s, text[ls..le])
+        s.push_str("\n    ")
+        // Preserve tab stops from the source line.
+        for b in text[ls..lo] {
+            s.push(if b == '\t' { '\t' } else { ' ' })
+        }
+        for _ in 0..width {
+            s.push('^')
+        }
+    }
+}
+
+pub fn json_string(inout out: String, s: str) { wire.json_string(&out, s) }
+
+pub fn utf8_at(s: str, i: i64) -> i64 { wire.utf8_at(s, i) }
+
+// `s` with each invalid part replaced by U+FFFD.
+pub fn push_lossy(inout out: String, s: str) {
+    var i = 0
+    while i < s.len {
+        let n = utf8_at(s, i)
+        if n > 0 {
+            out.push_str(s[i..i + n])
+            i += n
+        } else {
+            out.push_str("\xef\xbf\xbd")
+            i -= n
+        }
+    }
+}

@@ -1,0 +1,41 @@
+// Only native Linux compilers load LLVM's C API (backend.native.jh).
+// All hosts support LLVM IR generation and the built-in backends.
+import cache
+import target
+import timing
+
+const UNAVAILABLE = "this compiler cannot load LLVM. Use the built-in backend or emit-llvm"
+
+pub fn object(
+    ir: str,
+    path: str,
+    opt: str,
+    tgt: target.Target,
+    profile: target.Profile,
+    sanitize: target.Sanitizer,
+    workers: i64,
+    storage: cache.Config,
+    inout timer: timing.Timer
+) -> Result((), String) {
+    Err(UNAVAILABLE.to_string())
+}
+
+pub fn objects(
+    ir: str,
+    stem: str,
+    opt: str,
+    tgt: target.Target,
+    profile: target.Profile,
+    sanitize: target.Sanitizer,
+    workers: i64,
+    storage: cache.Config,
+    inout timer: timing.Timer
+) -> Result(Vec(String), String) {
+    Err(UNAVAILABLE.to_string())
+}
+
+pub fn build_key(
+    ir: str, opt: str, tgt: target.Target, profile: target.Profile, sanitize: target.Sanitizer
+) -> Option(String) {
+    None
+}

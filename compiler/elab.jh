@@ -1,0 +1,1004 @@
+// Initialization: which locals hold a value at each point. Uses of a moved
+// value are errors; drops of moved values are removed; a value moved on
+// only some paths gets a flag, and its drop checks the flag. The Rust
+// compiler's `elab.rs`.
+
+import std.mem
+import std.map
+import diag
+import mir
+import types
+
+type Diag = diag.Diag
+type Span = diag.Span
+type Place = mir.Place
+type Proj = mir.Proj
+type Operand = mir.Operand
+type Rvalue = mir.Rvalue
+type Const = mir.Const
+type Stmt = mir.Stmt
+type Term = mir.Term
+type Body = mir.Body
+
+enum St {
+    Uninit
+    Init
+    // Init on some paths, not on others.
+    Maybe
+    // Some parts moved out (only temporaries, which are then forgotten).
+    Partial
+}
+
+impl Eq for St {
+    fn eq(self, other: St) -> bool {
+        self as i64 == other as i64
+    }
+}
+
+// A reached block has a state for every local. Pack sixteen into each
+// word so joining two incoming paths takes just a bitwise OR per word.
+// The low two bits say which of uninitialized and initialized are
+// possible. Partial dominates both, so it sets all three bits.
+#[derive(Clone)]
+struct State {
+    words: Vec(u64)
+}
+
+impl State {
+    fn initial(n: i64) -> State {
+        State { words: Vec(u64).filled((n + 15) / 16, 0x1111_1111_1111_1111) }
+    }
+
+    fn get(self, local: u32) -> St {
+        let i = local as i64
+        match (self.words[i / 16] >> ((i % 16 * 4) as u64)) & 7 {
+            1 => St.Uninit
+            2 => St.Init
+            3 => St.Maybe
+            7 => St.Partial
+            _ => panic("invalid initialization state")
+        }
+    }
+
+    fn set(inout self, local: u32, s: St) {
+        let i = local as i64
+        let shift = (i % 16 * 4) as u64
+        let bits: u64 = match s {
+            Uninit => 1
+            Init => 2
+            Maybe => 3
+            Partial => 7
+        }
+        self.words[i / 16] = (self.words[i / 16] & !((7 as u64) << shift)) | (bits << shift)
+    }
+
+    fn join(inout self, incoming: State) -> bool {
+        if self.words.is_empty() {
+            self.words = incoming.words.clone()
+            return true
+        }
+        var changed = false
+        for i, word in incoming.words {
+            let merged = self.words[i] | word
+            if merged != self.words[i] {
+                self.words[i] = merged
+                changed = true
+            }
+        }
+        changed
+    }
+}
+
+// A drop of a whole local, and the state of the local there.
+struct Edit {
+    block: i64
+    stmt: i64
+    st: St
+}
+
+fn no_span() -> Span {
+    Span.new(0, 0, 0)
+}
+
+pub struct Failure {
+    pub diagnostic: Diag
+    pub erasure: bool
+}
+
+pub fn run(inout f: mir.Function, t: types.Types) -> Result((), Failure) {
+    let rev = f.reversible.clone()
+    let at = f.span
+    match &f.body {
+        Some(body) => {
+            match world_moves(body, t) {
+                Some(d) => return Err(Failure { diagnostic: d, erasure: false })
+                None => {}
+            }
+            let first_guard = match run_body(&body) {
+                Ok(b) => b
+                Err(d) => return Err(Failure { diagnostic: d, erasure: false })
+            }
+            if t.has_linear_decls {
+                match linear_drop(body, t, first_guard) {
+                    Some(d) => return Err(Failure { diagnostic: d, erasure: false })
+                    None => {}
+                }
+            }
+            match rev {
+                Some(rev) => match erasure(body, rev, at, first_guard) {
+                    Some(d) => return Err(Failure { diagnostic: d, erasure: true })
+                    None => {}
+                }
+                None => {}
+            }
+        }
+        None => {}
+    }
+    Ok(())
+}
+
+fn world_moves(body: Body, t: types.Types) -> Option(Diag) {
+    var has_arena = false
+    for l in body.locals {
+        let ty = if t.is_ref(l.ty) { t.pointee(l.ty).unwrap() } else { l.ty }
+        match t.kind(ty) {
+            WorldArena(_, _, _) => {
+                has_arena = true
+                break
+            }
+            _ => {}
+        }
+    }
+    if !has_arena { return None }
+    for block in body.blocks {
+        for stmt in block.stmts {
+            match stmt {
+                Assign(_, r, span) => for o in rvalue_operands(r) {
+                    if moves_world_element(o) {
+                        return Some(Diag.new(
+                            span,
+                            "cannot move an owned value out of a world element"
+                        ))
+                    }
+                }
+                _ => {}
+            }
+        }
+        match block.term {
+            Call(_, args, _, _, span) => for o in args {
+                if moves_world_element(o) {
+                    return Some(Diag.new(span, "cannot move an owned value out of a world element"))
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn moves_world_element(o: Operand) -> bool {
+    let Operand.Move(p) = o else { return false }
+    for proj in p.proj {
+        match proj {
+            WorldElem(_) => return true
+            _ => {}
+        }
+    }
+    false
+}
+
+fn linear_drop(body: Body, t: types.Types, first_guard: i64) -> Option(Diag) {
+    var reached = Vec(bool).filled(body.blocks.len(), false)
+    var work = Vec(i64).new()
+    work.push(0)
+    while work.len() > 0 {
+        let i = work.pop().unwrap()
+        if reached[i] { continue }
+        reached[i] = true
+        for s in succs(body.blocks[i].term) { work.push(s) }
+    }
+    for i, block in body.blocks {
+        if !reached[i] { continue }
+        for stmt in block.stmts {
+            let Stmt.Drop(place, span) = stmt else { continue }
+            let ty = place.ty(t, body.locals[place.local as i64].ty)
+            if !t.is_linear(ty) { continue }
+            let guarded = i >= first_guard && (i - first_guard) % 2 == 1
+            var msg = String.from("linear value of type `")
+            msg.push_str(t.show(ty).as_str())
+            msg.push_str("` would be dropped")
+            if guarded { msg.push_str(" after a move on only some paths") }
+            var detail = if guarded {
+                String.from("a drop flag guards the drop of ")
+            } else {
+                String.from("unconditional drop of ")
+            }
+            mir.show_place_from(&detail, place, local_name(body, place.local))
+            return Some(Diag.new(span, msg.as_str()).note(None, detail.as_str()))
+        }
+    }
+    None
+}
+
+// The forward declaration owns any user-facing erasure error for the pair.
+// Iterate in function order, even when elaboration ran on multiple workers.
+pub fn diagnostics(
+    functions: Vec(mir.Function),
+    sink failures: Vec((i64, Failure))
+) -> Vec(Diag) {
+    var forward_errors = map.Map(u32, bool).new()
+    for (i, _) in failures {
+        match functions[i].reversible {
+            Some(rev) if !rev.inverse => { let _ = forward_errors.insert(rev.forward, true) }
+            _ => {}
+        }
+    }
+    var errors = Vec(Diag).new()
+    for (i, Failure { diagnostic, erasure }) in failures.into_iter() {
+        if erasure {
+            let rev = functions[i].reversible.clone().unwrap()
+            if rev.inverse && forward_errors.contains(rev.forward) { continue }
+        }
+        errors.push(diagnostic)
+    }
+    errors
+}
+
+fn erasure(body: Body, rev: mir.Reversible, at: Span, first_guard: i64) -> Option(Diag) {
+    for i, block in body.blocks {
+        for stmt in block.stmts {
+            let mir.Stmt.Drop(place, span) = stmt else { continue }
+            let guarded = i >= first_guard && (i - first_guard) % 2 == 1
+            var detail = if guarded {
+                String.from("a drop flag guards the drop of ")
+            } else {
+                String.from("unconditional drop of ")
+            }
+            let local = local_name(body, place.local)
+            mir.show_place_from(&detail, place, local)
+            if guarded { detail.push_str(" after a move on only some paths") }
+            let msg = if rev.inverse {
+                "internal compiler error: a generated inverse erases information"
+            } else {
+                "a reversible function erases information"
+            }
+            var d = Diag.new(if rev.inverse { at } else { rev.span }, msg)
+                .note(Some(span), detail.as_str())
+            if rev.inverse { d = d.note(Some(rev.span), "forward declaration is here") }
+            return Some(d)
+        }
+    }
+    None
+}
+
+// Returns the starting index of the appended continuation/drop block pairs.
+fn run_body(inout body: Body) -> Result(i64, Diag) {
+    let n = body.locals.len()
+    let nb = body.blocks.len()
+    // Unreached blocks have no words. Every MIR body has a return local.
+    var entry = Vec(State).filled(nb, State { words: Vec(u64).new() })
+    var init = State.initial(n)
+    for i, l in body.locals {
+        if l.kind == mir.LocalKind.Arg {
+            init.set(i as u32, St.Init)
+        }
+    }
+    entry[0] = init
+    // Fixpoint over blocks.
+    var work = Vec(i64).new()
+    work.push(0)
+    var on = Vec(bool).filled(nb, false)
+    on[0] = true
+    while work.len() > 0 {
+        let b = work.pop().unwrap()
+        on[b] = false
+        var st = entry[b].clone()
+        for s in body.blocks[b].stmts {
+            transfer(&st, s, false, body)?
+        }
+        // All successors see the same state after the terminator.
+        term_transfer(&st, body.blocks[b].term, body, false)?
+        for succ in succs(body.blocks[b].term) {
+            if entry[succ].join(st) && !on[succ] {
+                on[succ] = true
+                work.push(succ)
+            }
+        }
+    }
+    // Check uses, and find drops to remove or guard.
+    var flags = Vec(Option(u32)).filled(n, None)
+    var edits = Vec(Edit).new()
+    for b in 0..nb {
+        if entry[b].words.is_empty() {
+            continue
+        }
+        var st = entry[b].clone()
+        for si, s in body.blocks[b].stmts {
+            match s {
+                Drop(p, _) => {
+                    if p.proj.len() == 0 {
+                        edits.push(Edit { block: b, stmt: si, st: st.get(p.local) })
+                    }
+                }
+                _ => {}
+            }
+            match transfer(&st, s, true, body) {
+                Ok(_) => {}
+                Err(d) => return Err(with_move_note(d, body, entry[b], b, si))
+            }
+        }
+        match term_transfer(&st, body.blocks[b].term, body, true) {
+            Ok(_) => {}
+            Err(d) => return Err(with_move_note(d, body, entry[b], b, body.blocks[b].stmts.len()))
+        }
+    }
+    for e in edits {
+        if e.st == St.Maybe {
+            let l = drop_local(body, e.block, e.stmt) as i64
+            if flags[l].is_none() {
+                let sp = body.locals[l].span
+                body.locals.push(mir.LocalDecl {
+                    ty: types.BOOL,
+                    name: None,
+                    span: sp,
+                    mutable: true,
+                    kind: mir.LocalKind.Temp,
+                    scope_end: 0
+                })
+                flags[l] = Some((body.locals.len() - 1) as u32)
+            }
+        }
+    }
+    // Remove drops of values that are gone; guard the maybe ones.
+    var guarded = Vec(Edit).new()
+    for e in edits {
+        match e.st {
+            Uninit => body.blocks[e.block].stmts[e.stmt] = Stmt.Nop
+            Maybe => guarded.push(Edit { block: e.block, stmt: e.stmt, st: e.st })
+            Partial => {
+                let span = match body.blocks[e.block].stmts[e.stmt] {
+                    Drop(_, sp) => sp
+                    _ => no_span()
+                }
+                return Err(Diag.new(
+                    span,
+                    "internal error: a value with parts moved out is dropped whole"
+                ))
+            }
+            Init => {}
+        }
+    }
+    if !guarded.is_empty() {
+        insert_flags(&body, flags)
+        // Split blocks at guarded drops, last first so indices stay valid.
+        // (Rust sorts the drops by block and statement; they were found in
+        // that order.)
+        var k = guarded.len()
+        while k > 0 {
+            k -= 1
+            let b = guarded[k].block
+            let si = guarded[k].stmt
+            let (p, sp) = match body.blocks[b].stmts[si] {
+                Drop(p, sp) => (p.clone(), sp)
+                _ => continue
+            }
+            let flag = flags[p.local as i64].unwrap()
+            var keep = Vec(Stmt).new()
+            var rest = Vec(Stmt).new()
+            var i = 0
+            for s in mem.replace(&body.blocks[b].stmts, Vec(Stmt).new()).into_iter() {
+                if i < si {
+                    keep.push(s)
+                } else if i > si {
+                    rest.push(s)
+                }
+                i += 1
+            }
+            body.blocks[b].stmts = keep
+            let term = mem.replace(&body.blocks[b].term, Term.Pending)
+            let cont = body.blocks.len() as u32
+            body.blocks.push(mir.Block { stmts: rest, term: term })
+            let drop_b = body.blocks.len() as u32
+            var ds = Vec(Stmt).new()
+            ds.push(Stmt.Drop(p.clone(), sp))
+            ds.push(Stmt.Assign(
+                Place.local(flag),
+                Rvalue.Use(Operand.Const(Const.Bool(false))),
+                sp
+            ))
+            body.blocks.push(mir.Block { stmts: ds, term: Term.Goto(cont) })
+            var ts = Vec(mir.SwitchTarget).new()
+            ts.push(mir.SwitchTarget { value: 0, block: cont })
+            body.blocks[b].term = Term.Switch(Operand.Copy(Place.local(flag)), ts, drop_b)
+        }
+    }
+    Ok(nb)
+}
+
+fn drop_local(body: Body, b: i64, si: i64) -> u32 {
+    match body.blocks[b].stmts[si] {
+        Drop(p, _) => p.local
+        _ => panic("not a drop")
+    }
+}
+
+fn set_flag(f: u32, v: bool) -> Stmt {
+    Stmt.Assign(Place.local(f), Rvalue.Use(Operand.Const(Const.Bool(v))), no_span())
+}
+
+// A flag set at the start of a block, after a call.
+struct CallInit {
+    block: u32
+    flag: u32
+}
+
+// Sets each flag where its local gets or loses its value.
+fn insert_flags(inout body: Body, flags: Vec(Option(u32))) {
+    var call_inits = Vec(CallInit).new()
+    for b in 0..body.blocks.len() {
+        let old = mem.replace(&body.blocks[b].stmts, Vec(Stmt).new())
+        var new = Vec(Stmt).new()
+        for s in old.into_iter() {
+            let after = flag_updates(s, flags)
+            new.push(s)
+            for a in after.into_iter() {
+                new.push(a)
+            }
+        }
+        var pre = Vec(Stmt).new()
+        match body.blocks[b].term {
+            Call(_, args, dest, next, _) => {
+                for o in args {
+                    match o {
+                        Move(mp) => match flags[mp.local as i64] {
+                            Some(f) => pre.push(set_flag(f, false))
+                            None => {}
+                        }
+                        _ => {}
+                    }
+                }
+                if dest.proj.len() == 0 {
+                    match flags[dest.local as i64] {
+                        Some(f) => call_inits.push(CallInit { block: next, flag: f })
+                        None => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+        // A moved argument's flag clears before the call.
+        for s in pre.into_iter() {
+            new.push(s)
+        }
+        body.blocks[b].stmts = new
+    }
+    for c in call_inits {
+        let b = c.block as i64
+        var stmts = Vec(Stmt).new()
+        stmts.push(set_flag(c.flag, true))
+        for s in mem.replace(&body.blocks[b].stmts, Vec(Stmt).new()).into_iter() {
+            stmts.push(s)
+        }
+        body.blocks[b].stmts = stmts
+    }
+    // Every flag starts false, except a parameter's: it has its value on
+    // entry (a `sink` parameter moved on only some paths is dropped on the
+    // others).
+    var pre = Vec(Stmt).new()
+    for l, f in flags {
+        match f {
+            Some(f) => pre.push(set_flag(f, l >= 1 && l <= body.arg_count))
+            None => {}
+        }
+    }
+    for s in mem.replace(&body.blocks[0].stmts, Vec(Stmt).new()).into_iter() {
+        pre.push(s)
+    }
+    body.blocks[0].stmts = pre
+}
+
+// The flag changes a statement makes.
+fn flag_updates(s: Stmt, flags: Vec(Option(u32))) -> Vec(Stmt) {
+    var after = Vec(Stmt).new()
+    match s {
+        Assign(p, r, _) => {
+            for o in rvalue_operands(r) {
+                match o {
+                    Move(mp) => match flags[mp.local as i64] {
+                        Some(f) => after.push(set_flag(f, false))
+                        None => {}
+                    }
+                    _ => {}
+                }
+            }
+            if p.proj.len() == 0 {
+                match flags[p.local as i64] {
+                    Some(f) => after.push(set_flag(f, true))
+                    None => {}
+                }
+            }
+        }
+        Forget(l) => match flags[l as i64] {
+            Some(f) => after.push(set_flag(f, false))
+            None => {}
+        }
+        _ => {}
+    }
+    after
+}
+
+pub fn rvalue_operands(r: Rvalue) -> Vec(Operand) {
+    var v = Vec(Operand).new()
+    match r {
+        Use(o) => v.push(o.clone())
+        Un(_, o) => v.push(o.clone())
+        Cast(o, _, _) => v.push(o.clone())
+        Repeat(o, _) => v.push(o.clone())
+        Bin(_, a, b) => {
+            v.push(a.clone())
+            v.push(b.clone())
+        }
+        Offset(a, b) => {
+            v.push(a.clone())
+            v.push(b.clone())
+        }
+        Aggregate(_, os) => {
+            for o in os {
+                v.push(o.clone())
+            }
+        }
+        _ => {}
+    }
+    v
+}
+
+// The place `Ref`, `RefMut`, `Addr` or `Discriminant` reads, if any.
+pub fn rvalue_place(r: Rvalue) -> Option(Place) {
+    match r {
+        Ref(q) => Some(q.clone())
+        RefMut(q) => Some(q.clone())
+        Addr(q) => Some(q.clone())
+        Discriminant(q) => Some(q.clone())
+        _ => None
+    }
+}
+
+fn local_name(body: Body, l: u32) -> String {
+    match body.locals[l as i64].name {
+        Some(n) => "`" + n.as_str() + "`"
+        None => String.from("a value")
+    }
+}
+
+fn starts_deref(p: Place) -> bool {
+    p.proj.len() > 0 && p.proj[0] == Proj.Deref
+}
+
+// Checks that a place's root holds a value.
+fn use_place(st: State, p: Place, body: Body, span: Span) -> Result((), Diag) {
+    for pr in p.proj {
+        match pr {
+            Index(l) | WorldElem(l) => use_place(st, Place.local(l), body, span)?
+            _ => {}
+        }
+    }
+    match st.get(p.local) {
+        Init => Ok(())
+        Partial => {
+            if p.proj.len() > 0 && !starts_deref(p) {
+                return Ok(())
+            }
+            Err(moved_err(p, body, span))
+        }
+        Maybe => Err(Diag.new(span, (local_name(body, p.local) +
+            " is used here, but it may have been moved away before").as_str()))
+        Uninit => Err(moved_err(p, body, span))
+    }
+}
+
+fn moved_err(p: Place, body: Body, span: Span) -> Diag {
+    Diag.new(span, (local_name(body, p.local) + " is used here after it was moved away").as_str())
+}
+
+// ---- where a value was moved ----
+
+// The error at statement `si` of block `b` (the terminator if `si` is the
+// number of statements), with a note at each move of the value it uses
+// that reaches there.
+fn with_move_note(sink d: Diag, body: Body, entry: State, b: i64, si: i64) -> Diag {
+    var st = entry.clone()
+    for k in 0..si {
+        match transfer(&st, body.blocks[b].stmts[k], false, body) {
+            Ok(_) => {}
+            Err(_) => return d
+        }
+    }
+    let used = if si < body.blocks[b].stmts.len() {
+        stmt_reads(body.blocks[b].stmts[si])
+    } else {
+        term_reads(body.blocks[b].term)
+    }
+    var local: Option(u32) = None
+    for p in used {
+        if st.get(p.local) != St.Init {
+            local = Some(p.local)
+            break
+        }
+    }
+    let Some(l) = local else { return d }
+    var d = d
+    var count = 0
+    for mb in 0..body.blocks.len() {
+        let n = body.blocks[mb].stmts.len()
+        for k in 0..n + 1 {
+            let Some(span) = move_at(body, mb, k, l) else { continue }
+            if count < 3 && reaches(body, l, mb, k, b, si) {
+                d = d.note(Some(span), "moved here")
+                count += 1
+            }
+        }
+    }
+    d
+}
+
+// The span of statement `k` of block `b` (or its terminator) if it moves
+// the whole of local `l` away.
+fn move_at(body: Body, b: i64, k: i64, l: u32) -> Option(Span) {
+    let n = body.blocks[b].stmts.len()
+    var ops = Vec(Operand).new()
+    var span = no_span()
+    if k < n {
+        match body.blocks[b].stmts[k] {
+            Assign(_, r, sp) => {
+                ops = rvalue_operands(r)
+                span = sp
+            }
+            _ => return None
+        }
+    } else {
+        match body.blocks[b].term {
+            Call(callee, args, _, _, sp) => {
+                ops = args.clone()
+                match callee {
+                    Closure(o) => ops.push(o.clone())
+                    Ptr(o) => ops.push(o.clone())
+                    _ => {}
+                }
+                span = sp
+            }
+            _ => return None
+        }
+    }
+    for o in ops {
+        match o {
+            Move(p) => {
+                if p.local == l && p.proj.len() == 0 {
+                    return Some(span)
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+// Whether the CFG goes from just after position (`b0`, `k0`) to (`b1`,
+// `k1`) without assigning local `l` again.
+fn reaches(body: Body, l: u32, b0: i64, k0: i64, b1: i64, k1: i64) -> bool {
+    var seen = Vec(bool).new()
+    for _ in 0..body.blocks.len() {
+        seen.push(false)
+    }
+    // Blocks to scan, each from a statement index.
+    var work = Vec((i64, i64)).new()
+    let n0 = body.blocks[b0].stmts.len()
+    if k0 < n0 {
+        work.push((b0, k0 + 1))
+    } else {
+        for s in succs(body.blocks[b0].term) {
+            work.push((s, 0))
+        }
+    }
+    while work.len() > 0 {
+        let (b, from) = work.pop().unwrap()
+        if from == 0 {
+            if seen[b] {
+                continue
+            }
+            seen[b] = true
+        }
+        let n = body.blocks[b].stmts.len()
+        var blocked = false
+        for k in from..n {
+            if b == b1 && k == k1 {
+                return true
+            }
+            match body.blocks[b].stmts[k] {
+                Assign(p, _, _) => {
+                    if p.local == l && p.proj.len() == 0 {
+                        blocked = true
+                        break
+                    }
+                }
+                _ => {}
+            }
+        }
+        if blocked {
+            continue
+        }
+        if b == b1 && k1 == n {
+            return true
+        }
+        match body.blocks[b].term {
+            Call(_, _, dest, _, _) => {
+                if dest.local == l && dest.proj.len() == 0 {
+                    continue
+                }
+            }
+            _ => {}
+        }
+        for s in succs(body.blocks[b].term) {
+            work.push((s, 0))
+        }
+    }
+    false
+}
+
+fn succs(t: Term) -> Vec(i64) {
+    var out = Vec(i64).new()
+    match t {
+        Goto(b) => out.push(b as i64)
+        Switch(_, targets, otherwise) => {
+            for x in targets {
+                out.push(x.block as i64)
+            }
+            out.push(otherwise as i64)
+        }
+        Call(_, _, _, next, _) => out.push(next as i64)
+        Assert(_, _, next, _) => out.push(next as i64)
+        _ => {}
+    }
+    out
+}
+
+// The places a statement or terminator reads.
+fn stmt_reads(s: Stmt) -> Vec(Place) {
+    var out = Vec(Place).new()
+    match s {
+        Assign(p, r, _) => {
+            for o in rvalue_operands(r) {
+                push_operand_place(&out, o)
+            }
+            match rvalue_place(r) {
+                Some(q) => out.push(q)
+                None => {}
+            }
+            if p.proj.len() > 0 {
+                out.push(Place.local(p.local))
+            }
+        }
+        Drop(p, _) => out.push(p.clone())
+        _ => {}
+    }
+    out
+}
+
+fn term_reads(t: Term) -> Vec(Place) {
+    var out = Vec(Place).new()
+    match t {
+        Switch(o, _, _) => push_operand_place(&out, o)
+        Call(callee, args, _, _, _) => {
+            for o in args {
+                push_operand_place(&out, o)
+            }
+            match callee {
+                Closure(o) => push_operand_place(&out, o)
+                Ptr(o) => push_operand_place(&out, o)
+                _ => {}
+            }
+        }
+        Assert(o, _, _, _) => push_operand_place(&out, o)
+        _ => {}
+    }
+    out
+}
+
+fn push_operand_place(inout out: Vec(Place), o: Operand) {
+    match o {
+        Copy(p) => out.push(p.clone())
+        Move(p) => out.push(p.clone())
+        Const(_) => {}
+    }
+}
+
+fn op_transfer(
+    inout st: State,
+    o: Operand,
+    body: Body,
+    span: Span,
+    check: bool
+) -> Result((), Diag) {
+    match o {
+        Copy(p) => {
+            if check { use_place(st, p, body, span)? }
+        }
+        Move(p) => {
+            if check { use_place(st, p, body, span)? }
+            if p.proj.len() == 0 {
+                st.set(p.local, St.Uninit)
+            } else if !starts_deref(p) {
+                st.set(p.local, St.Partial)
+            }
+        }
+        Const(_) => {}
+    }
+    Ok(())
+}
+
+fn transfer(inout st: State, s: Stmt, check: bool, body: Body) -> Result((), Diag) {
+    match s {
+        Assign(p, r, span) => {
+            // Borrow operands in evaluation order. This runs on every
+            // visit to a block, including each trip around a loop.
+            match r {
+                Use(o) | Un(_, o) | Cast(o, _, _) | Repeat(o, _) => {
+                    op_transfer(&st, o, body, span, check)?
+                }
+                Bin(_, a, b) | Offset(a, b) => {
+                    op_transfer(&st, a, body, span, check)?
+                    op_transfer(&st, b, body, span, check)?
+                }
+                Aggregate(_, os) => {
+                    for o in os { op_transfer(&st, o, body, span, check)? }
+                }
+                Ref(q) | RefMut(q) | Addr(q) | Discriminant(q) => {
+                    if check { use_place(st, q, body, span)? }
+                }
+            }
+            if p.proj.len() == 0 {
+                st.set(p.local, St.Init)
+            } else if check {
+                for pr in p.proj {
+                    match pr {
+                        Index(l) | WorldElem(l) => use_place(st, Place.local(l), body, span)?
+                        _ => {}
+                    }
+                }
+                // Writing a part: the whole must hold a value (or the write
+                // goes through a borrow).
+                if starts_deref(p) || st.get(p.local) != St.Partial {
+                    use_place(st, Place.local(p.local), body, span)?
+                }
+            }
+        }
+        Drop(p, span) => {
+            if check && p.proj.len() > 0 && st.get(p.local) != St.Partial {
+                use_place(st, p, body, span)?
+            }
+        }
+        Forget(l) | StorageDead(l) | StorageLive(l) => st.set(l, St.Uninit)
+        Nop => {}
+    }
+    Ok(())
+}
+
+fn term_transfer(inout st: State, t: Term, body: Body, c: bool) -> Result((), Diag) {
+    match t {
+        Switch(discr, _, _) => op_transfer(&st, discr, body, no_span(), c)?
+        Call(callee, args, dest, _, span) => {
+            for o in args {
+                op_transfer(&st, o, body, span, c)?
+            }
+            match callee {
+                Closure(o) => op_transfer(&st, o, body, span, c)?
+                Ptr(o) => op_transfer(&st, o, body, span, c)?
+                _ => {}
+            }
+            if dest.proj.len() == 0 {
+                st.set(dest.local, St.Init)
+            }
+        }
+        Assert(cond, _, _, span) => op_transfer(&st, cond, body, span, c)?
+        _ => {}
+    }
+    Ok(())
+}
+
+#[test]
+fn initialization_joins_across_words() {
+    for a in [St.Uninit, St.Init, St.Maybe, St.Partial] {
+        for b in [St.Uninit, St.Init, St.Maybe, St.Partial] {
+            var left = State.initial(33)
+            left.set(15, a)
+            left.set(16, b)
+            left.set(32, St.Init)
+            var right = left.clone()
+            right.set(15, b)
+            right.set(16, a)
+            var entry = State { words: Vec(u64).new() }
+            assert(entry.join(left), "first incoming path reaches the block")
+            assert(entry.join(right) == (a != b), "only a new fact schedules another visit")
+            let merged = if a == b {
+                a
+            } else if a == St.Partial || b == St.Partial {
+                St.Partial
+            } else {
+                St.Maybe
+            }
+            assert(entry.get(15) == merged && entry.get(16) == merged, "join in both orders")
+            assert(!entry.join(left) && !entry.join(right), "repeated paths converge")
+            assert(entry.get(14) == St.Uninit && entry.get(17) == St.Uninit, "adjacent slots")
+            assert(entry.get(32) == St.Init, "last word")
+        }
+    }
+}
+
+// Exercise the shared MIR boundary directly. The reversible source subset
+// rejects erasing syntax before elaboration, so inject drops at this stage.
+fn erasure_fn(inverse: bool, conditional: bool, projected: bool, moves: bool) -> mir.Function {
+    let forward = Span.new(0, 1, 2)
+    let inverse_span = Span.new(0, 3, 4)
+    let at = Span.new(0, 5, 6)
+    var locals = Vec(mir.LocalDecl).new()
+    for kind in [mir.LocalKind.Ret, mir.LocalKind.Arg] {
+        locals.push(mir.LocalDecl { ty: types.I64, name: Some(String.from("cargo")),
+            span: at, mutable: true, kind, scope_end: 0 })
+    }
+    var blocks = Vec(mir.Block).new()
+    var stmts = Vec(Stmt).new()
+    let move_cargo = Stmt.Assign(Place.local(0), Rvalue.Use(Operand.Move(Place.local(1))), at)
+    if conditional {
+        var targets = Vec(mir.SwitchTarget).new()
+        targets.push(mir.SwitchTarget { value: 0, block: 2 })
+        blocks.push(mir.Block { stmts: Vec(Stmt).new(),
+            term: Term.Switch(Operand.Const(Const.Bool(false)), targets, 1) })
+        stmts.push(move_cargo)
+        blocks.push(mir.Block { stmts, term: Term.Goto(2) })
+        stmts = Vec(Stmt).new()
+    } else if moves {
+        stmts.push(move_cargo)
+    }
+    var drop_place = Place.local(1)
+    if projected { drop_place = drop_place.with(Proj.Field(0)) }
+    stmts.push(Stmt.Drop(drop_place, at))
+    blocks.push(mir.Block { stmts, term: Term.Return })
+    let body = Body { locals, blocks, arg_count: 1 }
+    mir.Function {
+        symbol: String.new(), name: String.new(),
+        sig: types.Sig { params: Vec(u32).new(), ret: types.I64, c_abi: false, variadic: false },
+        pass: Vec(mir.ParamPass).new(), body: Some(body), linkage: mir.Linkage.Internal,
+        variadic: false, returns_ref: false,
+        reversible: Some(mir.Reversible { forward: 0, span: forward, inverse }),
+        span: if inverse { inverse_span } else { forward }
+    }
+}
+
+#[test]
+fn reversible_drops_after_elaboration() {
+    var moved = erasure_fn(false, false, false, true)
+    let t = types.Types.new()
+    assert(run(&moved, t).is_ok(), "elaboration removes a moved slot's drop")
+    var projected = erasure_fn(false, false, true, false)
+    let failure = run(&projected, t).unwrap_err()
+    assert(
+        failure.erasure && failure.diagnostic.span.lo == 1,
+        "erasure is anchored at the forward declaration"
+    )
+    assert(failure.diagnostic.notes[0].msg == "unconditional drop of `cargo`.0", "projected drop")
+
+    var inverse = erasure_fn(true, false, false, false)
+    let failure = run(&inverse, t).unwrap_err()
+    assert(failure.diagnostic.msg.starts_with("internal compiler error"), "unmatched inverse drop")
+
+    var guarded = erasure_fn(false, true, false, false)
+    let forward = run(&guarded, t).unwrap_err()
+    assert(forward.diagnostic.notes[0].msg.contains("drop flag"), "partial-path drop")
+    var failures = Vec((i64, Failure)).new()
+    failures.push((0, failure))
+    failures.push((1, forward))
+    var functions = Vec(mir.Function).new()
+    functions.push(inverse)
+    functions.push(guarded)
+    let errors = diagnostics(functions, failures)
+    assert(errors.len() == 1 && errors[0].span.lo == 1, "reports only the forward drop")
+}

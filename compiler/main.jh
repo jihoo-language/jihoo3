@@ -1,0 +1,1388 @@
+// The jihoo compiler, written in jihoo. It was ported from the Rust
+// compiler (`crates/jihoo`) one pass at a time; each pass has a command that
+// prints what it makes, in the same format as the Rust compiler, so the two
+// can be compared (docs/internals/self-hosting.md).
+
+import std.env
+import std.fs
+import std.mem
+import std.os_thread
+import std.process
+// Supply wide arithmetic helpers even on hosts without libgcc_s.
+import std.rt
+import std.sys
+import std.thread
+import astdump
+import diag
+import lex
+import load
+import parse
+import target
+import types
+import mir
+import sema
+import service
+import interp
+import body
+import builtins
+import check
+import elab
+import fmt
+import format
+import wasm_direct
+import lsp
+import cache
+import native_cache
+import os
+import pat
+import timing
+import tinyasm_backend
+import tinyasm.elf
+import linux_link
+import tinyasm.elf_link
+
+// Version of the Jihoo compiler inherited by jihoo3.
+const VERSION = "0.6.0"
+
+const USAGE = "usage:\n  jihoo fmt <paths> [--check|--write] [--width N]  format source or check its layout\n  jihoo deps <file.jh> [--tests] [--manifest] print the loaded source files\n  jihoo deps --manifest-batch <files...>     write one manifest result per file\n  jihoo deps --inputs-batch <files...>       list opened files per root, including errors\n  jihoo check <file.jh> [--lib]                check without generating code\n  jihoo daemon [requests.jsonl]                compile requests from stdin or a file\n  jihoo lsp [-I dir] [--target t]               serve the Language Server Protocol on stdio\n  jihoo run <file.jh> [link inputs] [-- args]   compile and run a program\n  jihoo build <file.jh> [-o out] [link inputs]  compile a program\n  jihoo test <file.jh> [link inputs] [-- names]  run the file's #[test] functions\n  jihoo emit-mir <file.jh>                      print the compiler's MIR\n  jihoo emit-llvm <file.jh> [-o out]            print LLVM IR (jihoo-compat)\n  jihoo emit-obj <file.jh> [-o out.o]           emit an object file\n  jihoo emit-tokens <file.jh>                   print the tokens of one file\n  jihoo emit-ast <file.jh>                      print the syntax tree of one file\n  jihoo emit-program <file.jh>                  print every module a program loads\n  jihoo --version                               print the compiler's version\n\noptions:\n  -O0 -O1 -O2 -O3   optimization (default -O2)\n  -g                debug information for debuggers and profilers\n  --release         integer overflow wraps instead of trapping\n  --freestanding    use Linux system calls without libc\n  --wasm-stack-size <bytes>   WebAssembly stack space (default 1048576)\n  --no-cache        disable the compiler caches\n  -pie              link a position-independent native Linux executable\n  --target <t>      x86_64 or aarch64 (Linux or UEFI), wasm32 (WASI), kaguya (x86_64 KEF)\n  -I <dir>          also look for modules in <dir>\n  -o <file>         output file\n  --lib             omit the entry point (check/emit-obj/emit-llvm or wasm32 build)\n  -mno-red-zone     never use the stack below the stack pointer (for kernels)\n  -mgeneral-regs-only  no floating-point or vector registers (for kernels)\n  --sanitize=address|thread  check memory or data races as the program runs (native)\n  --keep-ll         keep the LLVM IR next to the output (jihoo-compat)\n  --error-format=text|json   diagnostics for every failure (default text)\n  --comptime-report <path>   write interpreter resource measurements as JSON\n  --time-passes     report the time and memory of each phase on standard error"
+
+// The optional compatibility driver shares the parser, frontend, native
+// linker, test harness and diagnostics. Only its entry point imports the IR
+// writer and LLVM C API.
+pub struct Output {
+    pub backend: str
+    pub opt: str
+    pub debug: bool
+    pub keep: bool
+    pub object: bool
+    pub library: bool
+    pub stack_bytes: u32
+    pub workers: i64
+    pub no_cache: bool
+    pub previous: Option(str)
+    pub time_passes: bool
+}
+
+pub trait Compatibility {
+    fn ir(self, sink prog: mir.Program, sources: diag.Sources, debug: bool, opt: str) -> String
+    fn compile(
+        self, sink prog: mir.Program, sources: diag.Sources, path: str, options: Output,
+        link: Vec(str), inout timer: timing.Timer
+    ) -> (Result((), String), Option(String))
+}
+
+fn main() { run(None) }
+
+pub fn run(extra: Option(dyn Compatibility)) {
+    // Leave enough stack for the parser and sema at the maximum nesting depth.
+    os_thread.with_stack(256 << 20, fn() { drive(extra) })
+}
+
+fn forward() -> never {
+    let Some(exe) = os.current_exe() else {
+        failure(diag.Kind.Backend, "this compiler cannot start jihoo-compat")
+    }
+    let path = os.join(os.parent(exe.as_str()), "jihoo-compat")
+    var args = Vec(str).new()
+    args.push("--from-jihoo")
+    // Preserve argv[0] to honor the jihoo-llvm alias. Only a compatibility
+    // binary consumes the marker, so an incorrect symlink cannot recurse.
+    let original = env.args()
+    args.extend_from_slice(original.as_slice())
+    match process.run(path.as_str(), args.as_slice()) {
+        Ok(process.Exit.Code(c)) => sys.exit(c)
+        Ok(process.Exit.Signal(s)) => sys.exit(128 + s)
+        Err(e) => failure(diag.Kind.Backend, ("cannot run " + path.as_str() + ": " +
+            e.to_string().as_str() + ". Build the optional driver with ./dev compat").as_str())
+    }
+}
+
+fn extension(extra: Option(dyn Compatibility)) -> ref dyn Compatibility {
+    match extra {
+        Some(x) => x
+        None => forward()
+    }
+}
+
+fn worker_budget() -> i64 {
+    let online = thread.cpu_count()
+    let Some(value) = env.get("JIHOO_THREADS") else { return online }
+    let Some(count) = value.parse_int() else { return online }
+    min(max(count, 1), online)
+}
+
+fn drive(extra: Option(dyn Compatibility)) {
+    var args = env.args()
+    if extra.is_some() && args.len() > 2 && args[1] == "--from-jihoo" {
+        args.remove(0)
+        args.remove(0)
+    }
+    if args.len() < 2 {
+        if json_requested() { usage("no command") }
+        fail(USAGE, 2)
+    }
+    let cmd = args[1]
+    let selected = selected_backend(args[0])
+    if cmd == "--compiler-executable" {
+        if extra.is_none() && (selected == "llvm" || selected == "clang") { forward() }
+        match os.current_exe() { Some(path) => println(path), None => {} }
+        return
+    }
+    if cmd == "--version" || cmd == "-V" {
+        println("jihoo " + VERSION)
+        return
+    }
+    if cmd == "--help" || cmd == "-h" {
+        println(USAGE)
+        return
+    }
+    if cmd == "daemon" {
+        if args.len() > 3 { usage("daemon accepts at most one request file") }
+        match service.serve(args.as_slice()[2..], worker_budget(), batch_link) {
+            Ok(_) => return
+            Err(e) => failure(diag.Kind.Io, e.as_str())
+        }
+    }
+    match cmd {
+        "fmt" | "deps" | "check" | "lsp" | "run" | "build" | "test" | "emit-mir" |
+            "emit-llvm" | "emit-obj" | "emit-tokens" | "emit-ast" | "emit-program" => {}
+        _ => usage_help("unknown command `" + cmd + "`")
+    }
+    let workers = worker_budget()
+    var file: Option(str) = None
+    var out: Option(str) = None
+    var opt = "-O2"
+    var search = Vec(String).new()
+    var tgt = target.Target.host()
+    var checked = true
+    var library = false
+    var codegen = target.Codegen.default()
+    var link = Vec(str).new()
+    var prog_args = Vec(str).new()
+    var keep_ll = false
+    var debug = false
+    var json_errors = false
+    var comptime_report: Option(str) = None
+    var time_passes = false
+    var freestanding = false
+    var wasm_stack: Option(u32) = None
+    var no_cache = false
+    var deps_tests = false
+    var deps_manifest = false
+    var deps_batch = false
+    var inputs_only = false
+    var build_key: Option(str) = None
+    var format_check = false
+    var format_write = false
+    // `fmt` takes several files and directories.
+    var paths = Vec(str).new()
+    var format_width = format.DEFAULT_WIDTH
+    // Without the standard library: for comparing sema between the two
+    // compilers on small programs (not in the usage).
+    var no_prelude = false
+    var i = 2
+    while i < args.len() {
+        let a = args[i]
+        if a == "--" {
+            for j in i + 1..args.len() {
+                prog_args.push(args[j])
+            }
+            break
+        } else if a == "-o" {
+            if cmd == "check" || cmd == "fmt" || cmd == "deps" {
+                usage(cmd + " does not accept output options")
+            }
+            i += 1
+            if i < args.len() {
+                out = Some(args[i])
+            }
+        } else if a == "-I" {
+            i += 1
+            if i < args.len() {
+                search.push(args[i].to_string())
+            }
+        } else if a == "--target" {
+            i += 1
+            var t: Option(target.Target) = None
+            if i < args.len() {
+                codegen.kaguya = args[i] == "kaguya"
+                t = if codegen.kaguya { Some(target.Target.X86_64) }
+                else { target.Target.parse(args[i]) }
+            }
+            match t {
+                Some(t) => tgt = t
+                None => usage("unknown target; use x86_64, aarch64, wasm32 or kaguya")
+            }
+        } else if a == "--wasm-stack-size" {
+            i += 1
+            if i >= args.len() { usage("--wasm-stack-size requires a byte count") }
+            let n = args[i].parse_int().unwrap_or(0)
+            if n < 16 || n > 4294967264 || n % 16 != 0 {
+                usage("--wasm-stack-size requires a multiple of 16 from 16 to 4294967264 bytes")
+            }
+            wasm_stack = Some(n as u32)
+        } else if a == "--width" && cmd == "fmt" {
+            i += 1
+            if i >= args.len() { usage("--width requires an integer from 20 to 1000") }
+            match parse_width(args[i]) {
+                Some(n) => format_width = n
+                None => usage("--width requires an integer from 20 to 1000")
+            }
+        } else if a == "--check" && cmd == "fmt" {
+            format_check = true
+        } else if a == "--write" && cmd == "fmt" {
+            format_write = true
+        } else if a == "--comptime-report" {
+            i += 1
+            if i >= args.len() { usage("--comptime-report requires a path") }
+            comptime_report = Some(args[i])
+        } else if a == "--time-passes" {
+            time_passes = true
+        } else if a == "--error-format=json" {
+            json_errors = true
+        } else if a == "--error-format=text" {
+            json_errors = false
+        } else if a == "--release" {
+            checked = false
+        } else if a == "--tests" && cmd == "deps" {
+            deps_tests = true
+        } else if (a == "--manifest-batch" || a == "--inputs-batch") && cmd == "deps" {
+            inputs_only = a == "--inputs-batch"
+            deps_batch = true
+        } else if a == "--manifest" && cmd == "deps" {
+            deps_manifest = true
+        } else if a == "--build-key" && cmd == "build" {
+            i += 1
+            if i >= args.len() {
+                usage("--build-key requires the previous key (or an empty argument)")
+            }
+            build_key = Some(args[i])
+        } else if a == "--freestanding" {
+            if cmd == "fmt" || cmd == "emit-tokens" || cmd == "emit-ast" {
+                usage("--freestanding requires a command that loads a program")
+            }
+            freestanding = true
+        } else if a == "--no-cache" {
+            no_cache = true
+        } else if a == "-g" {
+            debug = true
+        } else if a == "--keep-ll" {
+            keep_ll = true
+        } else if a == "-pie" {
+            if cmd != "build" && cmd != "run" && cmd != "test" {
+                usage("-pie requires build, run or test")
+            }
+            link.push(a)
+        } else if a == "--no-prelude" {
+            no_prelude = true
+        } else if a == "--lib" {
+            library = true
+        } else if a == "-mno-red-zone" {
+            codegen.no_red_zone = true
+        } else if a == "-mgeneral-regs-only" {
+            codegen.general_regs_only = true
+        } else if a == "--sanitize=address" {
+            codegen.sanitize = target.Sanitizer.Address
+        } else if a == "--sanitize=thread" {
+            codegen.sanitize = target.Sanitizer.Thread
+        } else if a == "-O0" || a == "-O1" || a == "-O2" || a == "-O3" {
+            opt = a
+        } else if a == "-h" || a == "--help" {
+            println(USAGE)
+            return
+        } else if (cmd == "fmt" || cmd == "deps") && !a.starts_with("-") {
+            paths.push(a)
+        } else if a.ends_with(".jh") && file.is_none() {
+            file = Some(a)
+        } else if a.starts_with("-") && !a.starts_with("-l") && !a.starts_with("-L") {
+            usage_help("unknown option `" + a + "`")
+        } else {
+            link.push(a)
+        }
+        i += 1
+    }
+    let kef = cmd == "build" && codegen.kaguya
+    if codegen.kaguya {
+        match cmd {
+            "build" | "check" | "deps" | "emit-mir" | "emit-obj" => {}
+            _ => usage("use build --target kaguya and run the .kef file in kaguyaOS")
+        }
+        if (kef || cmd == "emit-obj") && (selected != "tinyasm" || keep_ll) {
+            usage("--target kaguya requires tinyasm without --keep-ll")
+        }
+        if kef && debug { usage("KEF has no debug sections; use emit-obj for DWARF") }
+        if !link.is_empty() && (!kef || link.len() != 1 || !link[0].ends_with(".o")) {
+            usage("--target kaguya accepts only an optional runtime.o with build")
+        }
+        freestanding = true
+        library = true
+        codegen.no_red_zone = true
+        codegen.general_regs_only = true
+    }
+    if wasm_stack.is_some() && (!tgt.wasm() || (cmd != "build" && cmd != "run" && cmd != "test")) {
+        usage("--wasm-stack-size requires build, run or test with --target wasm32")
+    }
+    let stack_bytes = wasm_stack.unwrap_or(wasm_direct.DEFAULT_STACK)
+    if target.Target.host().wasm() && (cmd == "run" || cmd == "test") {
+        usage(
+            "a WASI compiler cannot start child processes. Use build and run the output on the host"
+        )
+    }
+    if cmd == "lsp" {
+        if tgt.wasm() && freestanding { usage("wasm32 cannot use --freestanding") }
+        if file.is_some() || paths.len() > 0 || link.len() > 0 || out.is_some() {
+            usage("lsp takes no files; it reads the protocol on standard input")
+        }
+        sys.exit(lsp.serve(search, tgt, freestanding, VERSION, workers))
+    }
+    if comptime_report.is_some() &&
+        (cmd == "fmt" || cmd == "emit-tokens" || cmd == "emit-ast" || cmd == "emit-program" || cmd == "deps") {
+        usage("--comptime-report requires checking or code generation")
+    }
+    if time_passes &&
+        (cmd == "fmt" || cmd == "emit-tokens" || cmd == "emit-ast" || cmd == "emit-program" || cmd == "deps") {
+        usage("--time-passes requires checking or code generation")
+    }
+    if cmd == "fmt" {
+        if keep_ll || link.len() > 0 || prog_args.len() > 0 {
+            usage("fmt does not accept output options, link inputs or program arguments")
+        }
+        if paths.len() == 0 { usage_help("no source file") }
+        if format_check && format_write { usage("fmt accepts --check or --write, not both") }
+        format_paths(paths, format_check, format_write, json_errors, format_width)
+        return
+    }
+    if cmd == "deps" {
+        if keep_ll || link.len() > 0 || (!deps_batch && prog_args.len() > 0) {
+            usage("deps does not accept output options, link inputs or program arguments")
+        }
+        if deps_batch {
+            paths.extend_from_slice(prog_args.as_slice())
+            if paths.is_empty() { usage_help("no source file") }
+            load.manifest_batch(
+                paths.as_slice(),
+                load.default_search(search),
+                tgt,
+                deps_tests,
+                no_prelude,
+                freestanding,
+                inputs_only
+            )
+            return
+        }
+        if paths.len() != 1 || !paths[0].ends_with(".jh") {
+            usage_help("deps takes one source file")
+        }
+        file = Some(paths[0])
+    }
+    let file = match file {
+        Some(f) => f
+        None => usage_help("no source file")
+    }
+    if cmd == "check" && (keep_ll || link.len() > 0 || prog_args.len() > 0) {
+        usage(cmd + " does not accept output options, link inputs or program arguments")
+    }
+    if cmd == "emit-tokens" || cmd == "emit-ast" {
+        emit_syntax(file, cmd == "emit-ast", json_errors)
+        return
+    }
+    if tgt.wasm() {
+        if codegen.general_regs_only || codegen.no_red_zone {
+            usage("wasm32 does not support native kernel code generation options")
+        }
+    }
+    let generate = cmd == "build" || cmd == "run" || cmd == "emit-obj" || cmd == "test"
+    let standalone = cmd != "emit-obj" && !debug && !keep_ll && link.is_empty()
+    let direct_wasm = tgt.wasm() && standalone && (selected == "tinyasm" || selected == "wasm")
+    let tinyasm = !tgt.wasm() && selected == "tinyasm"
+    if generate {
+        if selected == "wasm" {
+            if !tgt.wasm() { usage("JIHOO_BACKEND=wasm requires --target wasm32") }
+            if !standalone {
+                failure(
+                    diag.Kind.Backend,
+                    "the direct wasm backend needs a standalone build without -g or --keep-ll"
+                )
+            }
+        } else if selected != "tinyasm" && selected != "llvm" && selected != "clang" {
+            failure(
+                diag.Kind.Backend,
+                if tgt.wasm() { "unknown JIHOO_BACKEND for wasm32; use wasm or clang" }
+                else { "unknown JIHOO_BACKEND; use llvm, clang or tinyasm" }
+            )
+        }
+        if tgt.wasm() && !direct_wasm && target.Target.host().wasm() {
+            failure(
+                diag.Kind.Backend,
+                "this WebAssembly build requires an external clang driver on a Linux host"
+            )
+        }
+    }
+    if extra.is_none() && (
+        cmd == "emit-llvm" || (generate && (keep_ll || (!tinyasm && !direct_wasm)))
+    ) {
+        forward()
+    }
+    let options = Output {
+        backend: selected,
+        opt,
+        debug,
+        keep: keep_ll,
+        object: cmd == "emit-obj",
+        library,
+        stack_bytes,
+        workers,
+        no_cache,
+        previous: if out.is_some() { build_key } else { None },
+        time_passes
+    }
+    var sources = diag.Sources.new()
+    var timer = timing.Timer.start()
+    let loaded = load.load(
+        file, load.default_search(search), tgt.name(), &sources, no_prelude,
+        cmd == "test" || deps_tests, freestanding
+    )
+    let a = match loaded {
+        Ok(a) => a
+        Err(d) => {
+            timer.lap("load")
+            report_times(timer, time_passes)
+            source_error(sources, d, json_errors)
+        }
+    }
+    if cmd == "emit-program" {
+        print(astdump.program(a))
+        return
+    }
+    if cmd == "deps" {
+        print(load.dependencies(a, sources, tgt, deps_manifest))
+        return
+    }
+    timer.lap("load")
+    if library && ((cmd == "build" && !tgt.wasm() && !kef) || cmd == "run" || cmd == "test") {
+        usage("use `emit-obj --lib` to build a C-linkable library object")
+    }
+    match comptime_report {
+        Some(path) => match os.canonical(path) {
+            Some(destination) => {
+                for source in sources.files {
+                    match os.canonical(source.path.as_str()) {
+                        Some(input) => if input == destination {
+                            usage("compile-time report would overwrite a source file")
+                        }
+                        None => {}
+                    }
+                }
+            }
+            None => {}
+        }
+        None => {}
+    }
+    // Preserve the usual diagnostics for invalid combinations, reports
+    // and side outputs. Cache only an ELF object from a complete check.
+    let entry = if tinyasm && generate && !no_cache && !debug && !keep_ll &&
+        comptime_report.is_none() && a.profile.name() != "uefi" &&
+        !(a.profile.bare() && (codegen.sanitize.name() != "" || link.contains("-pie"))) {
+        native_cache.entry(a, sources, tgt, checked, library, codegen, opt)
+    } else { None }
+    let cached = native_cache.lookup(entry, &timer)
+    let program: Option(mir.Program) = if cached.is_some() { None } else {
+        Some(analyze(a, sources, tgt, checked, codegen, cmd, link, options,
+            comptime_report, json_errors, &timer))
+    }
+    if cmd == "check" {
+        report_times(timer, time_passes)
+        return
+    }
+    if cmd == "emit-mir" {
+        let prog = program.unwrap()
+        var text = String.new()
+        for f in prog.fns {
+            text.push_str(mir.show_function(prog, f).as_str())
+        }
+        timer.lap("MIR text")
+        report_times(timer, time_passes)
+        print(text)
+    } else if cmd == "emit-llvm" {
+        let ll = extension(extra).ir(program.unwrap(), sources, debug, opt)
+        timer.lap("IR generation")
+        report_times(timer, time_passes)
+        match out {
+            Some(o) => match fs.write_file(o, ll.as_str()) {
+                Ok(_) => {}
+                Err(e) => failure(
+                    diag.Kind.Io,
+                    ("cannot write " + o + ": " + e.to_string().as_str()).as_str()
+                )
+            }
+            None => print(ll)
+        }
+    } else if cmd == "emit-obj" || kef {
+        let output = match out {
+            Some(o) => String.from(o)
+            None if kef => file_stem(file) + ".kef"
+            None => with_extension(file_stem(file), "o")
+        }
+        let emitted: Result((), String) = if tinyasm {
+            let bytes: Result(Vec(u8), String) = match cached {
+                Some(data) => Ok(data)
+                None => {
+                    var prog = program.unwrap()
+                    tinyasm_object(&prog, sources, file, debug, opt != "-O0", None, entry, &timer)
+                }
+            }
+            match bytes {
+                Ok(bytes) if kef => link_kaguya(bytes, file, search, link, output.as_str(), &timer)
+                Ok(bytes) => match fs.write_bytes(output.as_str(), bytes.as_slice()) {
+                    Ok(_) => Ok(())
+                    Err(e) => Err("cannot write " + output.as_str() + ": " + e.to_string().as_str())
+                }
+                Err(e) => Err(e)
+            }
+        } else {
+            extension(extra).compile(
+                program.unwrap(),
+                sources,
+                output.as_str(),
+                options,
+                link,
+                &timer
+            ).0
+        }
+        match emitted {
+            Ok(_) => {}
+            Err(e) => {
+                report_times(timer, time_passes)
+                failure(diag.Kind.Backend, e.as_str())
+            }
+        }
+        report_times(timer, time_passes)
+    } else if cmd == "build" || cmd == "run" || cmd == "test" {
+        let profile = a.profile
+        let uefi = match profile { Uefi => true, _ => false }
+        if uefi && cmd != "build" {
+            failure(
+                diag.Kind.Usage,
+                "a UEFI program runs in firmware, not here; build it and boot the .efi file"
+            )
+        }
+        let tests = a.tests.clone()
+        // The backend needs only MIR, so release the syntax trees.
+        drop(a)
+        var exe = String.new()
+        var scratch: Option(String) = None
+        match out {
+            Some(o) => exe = String.from(o)
+            None => {
+                if cmd == "build" {
+                    exe = String.from(file_stem(file))
+                    if uefi { exe.push_str(".efi") }
+                    if tgt.wasm() { exe.push_str(".wasm") }
+                } else {
+                    let dir = match os.make_temp_dir(os.temp_dir().as_str(), "jihoo-run-") {
+                        Ok(path) => path
+                        Err(e) => failure(diag.Kind.Io, e.as_str())
+                    }
+                    exe = os.join(dir.as_str(), if tgt.wasm() { "program.wasm" } else { "program" })
+                    scratch = Some(dir)
+                }
+            }
+        }
+        let (linked, fingerprint): (Result((), String), Option(String)) = if tinyasm {
+            let result = match cached {
+                Some(obj) => link_native(obj, tgt, profile, codegen.sanitize, exe.as_str(),
+                    opt, link, debug, &timer)
+                None => link_tinyasm(program.unwrap(), sources, file, debug, exe.as_str(),
+                    opt, link, keep_ll, extra, entry, &timer)
+            }
+            (result, None)
+        } else if direct_wasm {
+            (emit_wasm(program.unwrap(), exe.as_str(), stack_bytes, &timer), None)
+        } else {
+            extension(extra).compile(program.unwrap(), sources, exe.as_str(), options, link, &timer)
+        }
+        // The phases end before the program runs.
+        report_times(timer, time_passes)
+        match linked {
+            Ok(_) => {}
+            Err(e) => {
+                remove_temporary_executable(exe.as_str(), scratch)
+                failure(diag.Kind.Backend, e.as_str())
+            }
+        }
+        match &fingerprint {
+            Some(key) => println(key)
+            None => {}
+        }
+        let runner = if tgt.wasm() { env.get("JIHOO_WASM_RUNNER").unwrap_or("wasmtime") }
+        else { exe.as_str() }
+        if cmd == "test" {
+            let passed = run_tests(
+                runner,
+                if tgt.wasm() { Some(exe.as_str()) } else { None },
+                tests,
+                prog_args
+            )
+            remove_temporary_executable(exe.as_str(), scratch)
+            match passed {
+                Ok(ok) => sys.exit(if ok { 0 } else { 1 })
+                Err(e) => failure(diag.Kind.Io, e.as_str())
+            }
+        }
+        if cmd == "run" {
+            var args = Vec(str).new()
+            if tgt.wasm() { args.push(exe.as_str()) }
+            args.extend_from_slice(prog_args.as_slice())
+            let status = process.run(runner, args.as_slice())
+            remove_temporary_executable(exe.as_str(), scratch)
+            match status {
+                Ok(s) => match s {
+                    Code(c) => sys.exit(c)
+                    Signal(sig) => sys.exit(128 + sig)
+                }
+                Err(e) => failure(
+                    diag.Kind.Io,
+                    ("cannot run " + runner + ": " + e.to_string().as_str()).as_str()
+                )
+            }
+        }
+    }
+}
+
+fn analyze(
+    a: load.Ast, sources: diag.Sources, tgt: target.Target, checked: bool,
+    codegen: target.Codegen, cmd: str, link: Vec(str), options: Output,
+    comptime_report: Option(str), json_errors: bool, inout timer: timing.Timer
+) -> mir.Program {
+    let workers = options.workers
+    let time_passes = options.time_passes
+    var evaluations = Vec(interp.Report).new()
+    let compiled = sema.compile(
+        a,
+        tgt,
+        checked,
+        options.library,
+        codegen,
+        comptime_report.is_some(),
+        workers,
+        &evaluations
+    )
+    timer.lap("sema")
+    match comptime_report {
+        Some(path) => {
+            let report = interp.report_json(evaluations, sources, tgt.name(), checked)
+            match fs.write_file(path, report.as_str()) {
+                Ok(_) => {}
+                Err(e) => failure(
+                    diag.Kind.Io,
+                    ("cannot write compile-time report: " + e.to_string().as_str()).as_str()
+                )
+            }
+            timer.lap("comptime report")
+        }
+        None => {}
+    }
+    var prog = match compiled {
+        Ok(p) => p
+        Err(d) => {
+            report_times(timer, time_passes)
+            source_error(sources, d, json_errors)
+        }
+    }
+    if codegen.kaguya {
+        let root = a.modules[a.root as i64].ast.file
+        match kaguya_entry(prog, root) {
+            Ok(_) => {}
+            Err(d) => {
+                report_times(timer, time_passes)
+                source_error(sources, d, json_errors)
+            }
+        }
+    }
+    if codegen.sanitize.name().len > 0 && prog.profile.bare() {
+        failure(
+            diag.Kind.Usage,
+            "--sanitize needs a native program: the sanitizers' runtime is built on libc"
+        )
+    }
+    if prog.profile.bare() {
+        for arg in link {
+            if arg == "-pie" { failure(diag.Kind.Usage, "-pie requires a native Linux program") }
+        }
+    }
+    if cmd != "emit-mir" || env.get("JIHOO_NO_ELAB").is_none() {
+        match check.program(&prog, workers, &timer) {
+            Ok(_) => {}
+            Err(d) => {
+                report_times(timer, time_passes)
+                source_error(sources, d, json_errors)
+            }
+        }
+    }
+    prog
+}
+
+fn kaguya_entry(prog: mir.Program, root: u32) -> Result((), diag.Diag) {
+    let message = "kaguyaOS needs `export fn kaguya_main(args: *u8, count: i64) -> never`"
+    for f in prog.fns {
+        let Export = f.linkage else { continue }
+        if f.symbol != "kaguya_main" { continue }
+        let params = f.sig.params
+        if params.len() != 2 || !prog.types.is_ptr(params[0]) ||
+            prog.types.pointee(params[0]) != Some(types.U8) || params[1] != types.I64 ||
+            f.sig.ret != types.NEVER {
+            return Err(diag.Diag.new(f.span, message))
+        }
+        return Ok(())
+    }
+    Err(diag.Diag.new(diag.Span.new(root, 0, 0), message))
+}
+
+fn remove_temporary_executable(exe: str, scratch: Option(String)) {
+    let Some(dir) = scratch else { return }
+    os.remove(exe)
+    fs.remove_dir(dir.as_str())
+}
+
+// Runs each test, or those whose names contain one of `filters`, in a
+// process of its own, as the harness's argument: a panic or a trap fails
+// only that test. Prints a line per test, then the output of those that
+// failed, and returns whether all passed.
+fn run_tests(
+    exe: str,
+    module: Option(str),
+    tests: Vec(String),
+    filters: Vec(str)
+) -> Result(bool, String) {
+    var chosen = Vec(str).new()
+    for t in tests {
+        var wanted = filters.len() == 0
+        for f in filters {
+            if t.as_str().contains(f) { wanted = true }
+        }
+        if wanted { chosen.push(t.as_str()) }
+    }
+    let noun = if chosen.len() == 1 { " test" } else { " tests" }
+    println("running " + fmt.n(chosen.len() as i128).as_str() + noun)
+    var failures = String.new()
+    var failed = 0
+    for t in chosen {
+        print("test " + t + " ... ")
+        let result = match module {
+            Some(path) => process.output(exe, [path, t])
+            None => process.output(exe, [t])
+        }
+        let o = match result {
+            Ok(o) => o
+            Err(e) => return Err("cannot run " + exe + ": " + e.to_string().as_str())
+        }
+        if o.status.success() {
+            println("ok")
+            continue
+        }
+        println("FAILED")
+        failed += 1
+        failures.push_str("\n---- " + t + " ----\n")
+        failures.push_str(o.stdout.as_str())
+        failures.push_str(o.stderr.as_str())
+        match o.status {
+            Code(c) => failures.push_str("exit status " + fmt.n(c as i128).as_str() + "\n")
+            Signal(sig) => failures.push_str("signal " + fmt.n(sig as i128).as_str() + "\n")
+        }
+    }
+    if failed > 0 {
+        print("\nfailures:\n" + failures.as_str())
+    }
+    let passed = chosen.len() - failed
+    let result = if failed == 0 { "ok" } else { "FAILED" }
+    println(
+        "\ntest result: " + result + ". " +
+            fmt.n(passed as i128).as_str() + " passed; " + fmt.n(failed as i128).as_str() +
+            " failed; " + fmt.n((tests.len() - chosen.len()) as i128).as_str() + " filtered out"
+    )
+    Ok(failed == 0)
+}
+
+// Where the file name starts in a path.
+pub fn name_start(path: str) -> i64 {
+    var start = 0
+    for i in 0..path.len {
+        if path[i] == '/' {
+            start = i + 1
+        }
+    }
+    start
+}
+
+fn selected_backend(program: str) -> str {
+    match env.get("JIHOO_BACKEND") { Some(name) => return name, None => {} }
+    if program == "jihoo-llvm" || program.ends_with("/jihoo-llvm") { return "llvm" }
+    "tinyasm"
+}
+
+// The file name without its directory and extension (Rust's `file_stem`).
+fn file_stem(path: str) -> str {
+    let name = path[name_start(path)..path.len]
+    var end = name.len
+    for i in 1..name.len {
+        if name[i] == '.' {
+            end = i
+        }
+    }
+    name[0..end]
+}
+
+// The path with its extension replaced (Rust's `with_extension`).
+pub fn with_extension(path: str, ext: str) -> String {
+    path[0..name_start(path)] + file_stem(path) + "." + ext
+}
+
+fn emit_wasm(
+    sink prog: mir.Program, output: str, stack_bytes: u32, inout timer: timing.Timer
+) -> Result((), String) {
+    let bytes = wasm_direct.emit(prog, stack_bytes)?
+    timer.lap("WebAssembly")
+    match fs.write_bytes(output, bytes.as_slice()) {
+        Ok(_) => Ok(())
+        Err(e) => Err("cannot write " + output + ": " + e.to_string().as_str())
+    }
+}
+
+fn tinyasm_object(
+    inout prog: mir.Program,
+    sources: diag.Sources,
+    root: str,
+    debug: bool,
+    optimize: bool,
+    firmware: Option([str]),
+    entry: Option(native_cache.Entry),
+    inout timer: timing.Timer
+) -> Result(Vec(u8), String) {
+    let result = tinyasm_backend.object_with_inputs(&prog, sources, root, debug, optimize, firmware)
+    timer.lap("tinyasm object")
+    let obj = result?
+    native_cache.store(entry, obj.as_slice(), &timer)
+    Ok(obj)
+}
+
+fn batch_link(
+    inout slot: Option(mir.Program), sources: diag.Sources, file: str, exe: str, opt: str
+) -> Result((), String) {
+    let prog = mem.replace(&slot, None).unwrap()
+    var timer = timing.Timer.start()
+    link_tinyasm(prog, sources, file, false, exe, opt, Vec(str).new(), false, None, None, &timer)
+}
+
+fn kaguya_runtime(file: str, search: Vec(String), link: Vec(str)) -> Result(String, String) {
+    if !link.is_empty() { return Ok(link[0].to_string()) }
+    let local = os.join(os.parent(file), "runtime.o")
+    if os.exists(local.as_str()) { return Ok(local) }
+    for dir in load.default_search(search) {
+        let path = os.join(dir.as_str(), "runtime.o")
+        if os.exists(path.as_str()) { return Ok(path) }
+    }
+    Err("cannot find the kaguyaOS runtime.o; supply its path or use -I".to_string())
+}
+
+fn link_kaguya(
+    sink obj: Vec(u8), file: str, search: Vec(String), link: Vec(str), output: str,
+    inout timer: timing.Timer
+) -> Result((), String) {
+    let runtime = kaguya_runtime(file, search, link)?
+    let image = elf_link.kaguya(runtime.as_str(), obj)?
+    timer.lap("link")
+    if !cache.materialize_executable(output, image.as_slice()) {
+        return Err("cannot write KEF executable " + output)
+    }
+    Ok(())
+}
+
+fn link_tinyasm(
+    sink prog: mir.Program,
+    sources: diag.Sources,
+    root: str,
+    debug: bool,
+    exe: str,
+    opt: str,
+    link: Vec(str),
+    keep: bool,
+    extra: Option(dyn Compatibility),
+    entry: Option(native_cache.Entry),
+    inout timer: timing.Timer
+) -> Result((), String) {
+    var prog = prog
+    let tgt = prog.target
+    let profile = prog.profile
+    let sanitize = prog.codegen.sanitize
+    let linker = env.get("JIHOO_LINKER")
+    let firmware: Option([str]) = if profile.name() == "uefi" &&
+        (linker == Some("tinyasm") ||
+        link.is_empty() && linker.is_none() && env.get("JIHOO_LD").is_none()) {
+            Some(link.as_slice())
+        } else { None }
+    let obj = tinyasm_object(&prog, sources, root, debug, opt != "-O0", firmware, entry, &timer)?
+    if keep {
+        let ll = extension(extra).ir(prog, sources, debug, opt)
+        timer.lap("IR generation")
+        keep_ir(exe, ll.as_str())?
+    }
+    if firmware.is_some() {
+        return match fs.write_bytes(exe, obj.as_slice()) {
+            Ok(_) => Ok(())
+            Err(e) => Err("cannot write " + exe + ": " + e.to_string().as_str())
+        }
+    }
+    link_native(obj, tgt, profile, sanitize, exe, opt, link, debug, &timer)
+}
+
+fn link_native(
+    sink obj: Vec(u8), tgt: target.Target, profile: target.Profile, sanitize: target.Sanitizer,
+    exe: str, opt: str, link: Vec(str), debug: bool, inout timer: timing.Timer
+) -> Result((), String) {
+    let machine = match tgt {
+        X86_64 => elf.Machine.X86_64
+        Aarch64 => elf.Machine.Aarch64
+        Wasm32 => return Err("wasm32 uses the WebAssembly backend".to_string())
+    }
+    let linker = env.get("JIHOO_LINKER")
+    if profile.name() == "freestanding" && link.is_empty() &&
+        (linker == Some("tinyasm") || (linker.is_none() && env.get("JIHOO_LD").is_none())) {
+        let linked = save_elf(
+            exe,
+            elf_link.standalone(machine, obj, linux_link.freestanding_base()?)
+        )
+        timer.lap("link")
+        return linked
+    }
+    if !profile.bare() && sanitize.name().len == 0 {
+        match linux_link.host_libraries(tgt, machine, link) {
+            None => {},
+            Some(libraries) => {
+                let pie = env.get("JIHOO_LINKER").is_none() || link.len() > 0
+                let linked = save_elf(exe, elf_link.host(machine, obj, libraries, pie))
+                timer.lap("link")
+                return linked
+            }
+        }
+    }
+    if target.Target.host().wasm() {
+        return Err("a WASI compiler can build standalone UEFI or --freestanding programs and emit native objects".to_string())
+    }
+    let dir = os.make_temp_dir(os.temp_dir().as_str(), "jihoo-tinyasm-")?
+    let path = os.join(dir.as_str(), "program.o")
+    let linked = match fs.write_bytes(path.as_str(), obj.as_slice()) {
+        Ok(_) => {
+            var paths = Vec(String).new()
+            paths.push(path.clone())
+            link_objects(paths, exe, opt, tgt, profile, sanitize, link, debug, true)
+        }
+        Err(e) => Err("cannot write " + path.as_str() + ": " + e.to_string().as_str())
+    }
+    os.remove(path.as_str())
+    fs.remove_dir(dir.as_str())
+    timer.lap("link")
+    linked
+}
+
+pub fn keep_ir(exe: str, ll: str) -> Result((), String) {
+    let path = with_extension(exe, "ll")
+    match fs.write_file(path.as_str(), ll) {
+        Ok(_) => Ok(())
+        Err(e) => Err("cannot write " + path.as_str() + ": " + e.to_string().as_str())
+    }
+}
+
+fn save_elf(exe: str, sink result: Result(Vec(u8), String)) -> Result((), String) {
+    let image = result?
+    if !cache.materialize_executable(exe, image.as_slice()) {
+        return Err("cannot write ELF executable " + exe)
+    }
+    Ok(())
+}
+
+pub fn link_objects(
+    objs: Vec(String),
+    exe: str,
+    opt: str,
+    tgt: target.Target,
+    profile: target.Profile,
+    sanitize: target.Sanitizer,
+    link: Vec(str),
+    uefi_dwarf: bool,
+    tinyasm: bool
+) -> Result((), String) {
+    let freestanding = profile.bare()
+    let uefi = match profile { Uefi => true, _ => false }
+    let linker = env.get("JIHOO_LINKER")
+    // A plain freestanding ELF build needs no external linker. Respect a
+    // configured toolchain and keep UEFI on the COFF linker.
+    let builtin = freestanding && !uefi && linker.is_none() && env.get("JIHOO_LD").is_none() &&
+        tinyasm
+    if builtin || linker == Some("tinyasm") {
+        if uefi { return Err("the tinyasm linker requires a Linux program".to_string()) }
+        if sanitize.name().len > 0 {
+            return Err("sanitizer runtimes require the system linker".to_string())
+        }
+        let machine = match tgt {
+            X86_64 => elf.Machine.X86_64,
+            Aarch64 => elf.Machine.Aarch64,
+            Wasm32 => return Err("wasm32 requires wasm-ld".to_string())
+        }
+        return save_elf(exe, if freestanding {
+            linux_link.freestanding(machine, objs, link)
+        } else { linux_link.executable(machine, objs, link, opt, tgt) })
+    }
+    let driver = if freestanding {
+        match env.get("JIHOO_LD") {
+            Some(s) => s
+            None => "ld.lld"
+        }
+    } else {
+        match env.get("JIHOO_CC") {
+            Some(s) => s
+            // Tinyasm uses the sanitizer ABI shared by GCC and clang.
+            // LLVM instrumentation still needs clang's compiler-rt.
+            None => if tgt.name() == target.Target.host().name() &&
+                (tinyasm || sanitize.name().len == 0) { "cc" } else { "clang" }
+        }
+    }
+    let out = "/out:" + exe
+    let flag = "-fsanitize=" + sanitize.name()
+    var c = Vec(str).new()
+    if uefi {
+        // lld's COFF linker, which `ld.lld` also is with `-flavor link`
+        c.push("-flavor")
+        c.push("link")
+        c.push("/subsystem:efi_application")
+        c.push("/entry:efi_main")
+        c.push("/nodefaultlib")
+        c.push("/opt:ref")
+        c.push(match tgt {
+            X86_64 => "/machine:x64",
+            Aarch64 => "/machine:arm64",
+            Wasm32 => return Err("wasm32 requires wasm-ld".to_string())
+        })
+        if uefi_dwarf { c.push("/debug:dwarf") }
+    } else if freestanding {
+        c.push("-m")
+        c.push(match tgt {
+            X86_64 => "elf_x86_64",
+            Aarch64 => "aarch64linux",
+            Wasm32 => return Err("wasm32 requires wasm-ld".to_string())
+        })
+        c.push("-static")
+        c.push("--gc-sections")
+        c.push("-e")
+        c.push("_start")
+    } else {
+        c.push(opt)
+        c.push("-w")
+        if driver.contains("clang") {
+            c.push("-target")
+            c.push(tgt.triple())
+        }
+    }
+    for o in objs { c.push(o.as_str()) }
+    for l in link { c.push(l) }
+    if sanitize.name().len > 0 { c.push(flag.as_str()) }
+    if !freestanding {
+        c.push("-lm")
+        c.push("-ldl")
+    }
+    if uefi {
+        c.push(out.as_str())
+    } else {
+        c.push("-o")
+        c.push(exe)
+    }
+    let o = match process.output(driver, c.as_slice()) {
+        Ok(o) => o
+        Err(e) => {
+            let set = if freestanding {
+                "JIHOO_LD to ld.lld"
+            } else {
+                "JIHOO_CC to a C linker driver"
+            }
+            return Err(
+                "cannot run " + driver + ": " + e.to_string().as_str() + " (set " + set + ")"
+            )
+        }
+    }
+    if !o.status.success() {
+        var msg = driver + " failed:\n"
+        var first = true
+        var missing_runtime = false
+        for l in o.stderr.as_str().lines() {
+            if l.contains("warning:") { continue }
+            if !first { msg.push('\n') }
+            msg.push_str(l)
+            first = false
+            if !tinyasm || missing_runtime { continue }
+            let missing = l.contains("cannot find") || l.contains("unable to find library") ||
+                l.contains("No such file")
+            if !missing { continue }
+            missing_runtime = match sanitize {
+                Address => l.contains("libasan.") || l.contains("-lasan:") || l.ends_with("-lasan")
+                Thread => l.contains("libtsan.") || l.contains("-ltsan:") || l.ends_with("-ltsan")
+                Off => false
+            }
+        }
+        if missing_runtime {
+            let lib = if sanitize.name() == "address" { "libasan" } else { "libtsan" }
+            msg.push_str(("\nnote: install " + lib + " for " + driver +
+                " or set JIHOO_CC to a compiler with " + flag.as_str()).as_str())
+        }
+        return Err(msg)
+    }
+    Ok(())
+}
+
+// The phase timings on standard error, if `--time-passes` asked for them.
+fn report_times(timer: timing.Timer, requested: bool) {
+    if requested { eprintln(timer.report()) }
+}
+
+fn fail(msg: str, code: i32) -> never {
+    eprintln(msg)
+    sys.exit(code)
+}
+
+// Whether the last `--error-format` option before `--` selects JSON. It is
+// looked up again when a failure is reported, so that options given after
+// the one that failed still apply.
+fn json_requested() -> bool {
+    let args = env.args()
+    var json = false
+    for i in 1..args.len() {
+        let a = args[i]
+        if a == "--" { break }
+        if a == "--error-format=json" {
+            json = true
+        } else if a == "--error-format=text" {
+            json = false
+        }
+    }
+    json
+}
+
+// A failure outside the program's source, exiting with status 1.
+fn failure(kind: diag.Kind, msg: str) -> never {
+    let d = diag.Diag.failure(kind, None, msg)
+    if json_requested() { fail(diag.Sources.new().render_json(d).as_str(), 1) }
+    fail("error: " + msg, 1)
+}
+
+// An invalid command line, exiting with status 2.
+fn usage(msg: str) -> never {
+    let d = diag.Diag.failure(diag.Kind.Usage, None, msg)
+    if json_requested() { fail(diag.Sources.new().render_json(d).as_str(), 2) }
+    fail("error: " + msg, 2)
+}
+
+// An invalid command line, followed by the usage in text.
+fn usage_help(msg: str) -> never {
+    if json_requested() { usage(msg) }
+    fail("error: " + msg + "\n\n" + USAGE, 2)
+}
+
+fn parse_width(text: str) -> Option(i64) {
+    var n = 0
+    for b in text {
+        if !is_digit(b) { return None }
+        n = n * 10 + (b - '0') as i64
+        if n > 1000 { return None }
+    }
+    if n < 20 { None } else { Some(n) }
+}
+
+// Formats files, and the `.jh` files in directories and the directories in
+// them, except those whose names start with `.`. One file is printed;
+// several are checked or rewritten, and every failure among them is
+// reported, in order, once all were formatted.
+fn format_paths(paths: Vec(str), check_only: bool, write: bool, json_errors: bool, width: i64) {
+    var files = Vec(String).new()
+    var visited = Vec(String).new()
+    var single = paths.len() == 1
+    for p in paths {
+        match fs.read_dir(p) {
+            Ok(_) => {
+                single = false
+                source_files(p, &files, &visited)
+            }
+            Err(_) => files.push(p.to_string())
+        }
+    }
+    if !single && !check_only && !write {
+        usage("fmt prints one file; use --check or --write for several files or a directory")
+    }
+    var sources = diag.Sources.new()
+    var failed = Vec(diag.Diag).new()
+    for file in files {
+        let text = match fs.read_file(file.as_str()) {
+            Ok(t) => t
+            Err(_) => {
+                failed.push(diag.Diag.failure(diag.Kind.Io, None, "cannot read " + file.as_str()))
+                continue
+            }
+        }
+        let id = sources.add(file.clone(), text)
+        let original = sources.files[id as i64].text.as_str()
+        let formatted = match format.source(id, original, width) {
+            Ok(s) => s
+            Err(d) => {
+                failed.push(d)
+                continue
+            }
+        }
+        if !check_only && !write {
+            print(formatted)
+        } else if formatted != original {
+            if check_only {
+                // Located at the first byte that differs.
+                let f = formatted.as_str()
+                var at = 0
+                while at < original.len && at < f.len && original[at] == f[at] {
+                    at += 1
+                }
+                let span = Some(diag.Span.new(id, at, at))
+                failed.push(diag.Diag.failure(diag.Kind.Format, span, "needs formatting"))
+            } else {
+                match fs.write_file(file.as_str(), formatted.as_str()) {
+                    Ok(_) => {}
+                    Err(_) => failed.push(diag.Diag.failure(
+                        diag.Kind.Io,
+                        None,
+                        "cannot write " + file.as_str()
+                    ))
+                }
+            }
+        }
+    }
+    if failed.len() == 0 { return }
+    if json_errors {
+        var first: Option(diag.Diag) = None
+        var rest = Vec(diag.Diag).new()
+        for d in failed.into_iter() {
+            match first {
+                Some(_) => rest.push(d)
+                None => first = Some(d)
+            }
+        }
+        var d = first.expect("no failures")
+        d.more = rest
+        fail(sources.render_json(d).as_str(), 1)
+    }
+    var text = String.new()
+    for i, d in failed {
+        if i > 0 { text.push('\n') }
+        match d.kind {
+            Format => {
+                text.push_str(sources.files[d.span.file as i64].path.as_str())
+                text.push_str(": needs formatting")
+            }
+            _ => text.push_str(sources.render(d).as_str())
+        }
+    }
+    fail(text.as_str(), 1)
+}
+
+// The `.jh` files under a directory, sorted, without hidden entries and
+// without visiting a directory twice through links.
+fn source_files(dir: str, inout files: Vec(String), inout visited: Vec(String)) {
+    match os.canonical(dir) {
+        Some(c) => {
+            for v in visited {
+                if v == c { return }
+            }
+            visited.push(c)
+        }
+        None => {}
+    }
+    let names = match fs.read_dir(dir) {
+        Ok(n) => n
+        Err(_) => return
+    }
+    for n in names {
+        if n.as_str().starts_with(".") { continue }
+        let path = if dir.ends_with("/") { dir + n.as_str() } else { dir + "/" + n.as_str() }
+        match fs.read_dir(path.as_str()) {
+            Ok(_) => source_files(path.as_str(), &files, &visited)
+            Err(_) => if n.as_str().ends_with(".jh") { files.push(path) }
+        }
+    }
+}
+
+// Both formats consume the same diagnostic, including its related notes.
+fn source_error(sources: diag.Sources, d: diag.Diag, json_errors: bool) -> never {
+    // Before any source was read, the error is that the root file could not be.
+    if sources.files.len() == 0 { failure(diag.Kind.Io, d.msg.as_str()) }
+    if json_errors { fail(sources.render_json(d).as_str(), 1) }
+    fail(sources.render(d).as_str(), 1)
+}
+
+// The tokens of one file, one per line: its byte range, whether a newline
+// came before it, and the token; or its syntax tree.
+fn emit_syntax(file: str, ast: bool, json_errors: bool) {
+    var sources = diag.Sources.new()
+    let text = match fs.read_file(file) {
+        Ok(t) => t
+        Err(_) => failure(diag.Kind.Io, "cannot read " + file)
+    }
+    let id = sources.add(file.to_string(), text)
+    let toks = match lex.lex(id, sources.files[id as i64].text.as_str()) {
+        Ok(t) => t
+        Err(d) => source_error(sources, d, json_errors)
+    }
+    if ast {
+        match parse.parse_module(id, toks) {
+            Ok(m) => print(astdump.module(m))
+            Err(d) => source_error(sources, d, json_errors)
+        }
+        return
+    }
+    var out = String.new()
+    for t in toks {
+        t.span.lo.show(&out)
+        out.push(' ')
+        t.span.hi.show(&out)
+        out.push_str(if t.nl_before { " 1 " } else { " 0 " })
+        match t.tok {
+            Ident => {
+                out.push_str("ident ")
+                out.push_str(t.text.as_str())
+            }
+            Int => {
+                out.push_str("int ")
+                t.int.show(&out)
+            }
+            Float => {
+                out.push_str("float ")
+                var f = t.float
+                unsafe { *(&f as *u64) }.show(&out)
+            }
+            Str => {
+                out.push_str("str ")
+                for b in t.text.as_str() {
+                    out.push(hex(b >> 4))
+                    out.push(hex(b & 15))
+                }
+            }
+            Char => {
+                out.push_str("char ")
+                t.int.show(&out)
+            }
+            OpAssign => {
+                out.push_str(t.op.text())
+                out.push('=')
+            }
+            Eof => out.push_str("eof")
+            k => out.push_str(lex.tok_text(k))
+        }
+        out.push('\n')
+    }
+    print(out)
+}
+
+fn hex(d: u8) -> u8 {
+    if d < 10 { '0' + d } else { 'a' + d - 10 }
+}

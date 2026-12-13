@@ -1,0 +1,44 @@
+// Phase timings (`--time-passes`): for each phase of a compilation, the
+// elapsed time, the CPU time of all the compiler's threads and of the
+// programs it ran (the linker), and the compiler's peak resident memory
+// once the phase ended, measured inside the compiler and written on
+// standard error.
+
+import std.sysno
+import timing_report
+
+pub type Timer = timing_report.Timer
+
+const MONOTONIC: i64 = 1
+const SELF: i64 = 0
+const CHILDREN: i64 = -1
+
+// Nanoseconds since some fixed point.
+pub fn now() -> i64 {
+    var ts = [0 as i64; 2]
+    unsafe { syscall(sysno.CLOCK_GETTIME, MONOTONIC, &ts[0]) }
+    ts[0] * 1000000000 + ts[1]
+}
+
+// `struct rusage`: user time, system time (each seconds and
+// microseconds), `ru_maxrss` in KiB, then fields not read here.
+fn usage(who: i64) -> [i64; 18] {
+    var u = [0 as i64; 18]
+    unsafe { syscall(sysno.GETRUSAGE, who, &u[0]) }
+    u
+}
+
+// User and system time of this process and its finished children, in
+// nanoseconds.
+pub fn cpu() -> i64 {
+    var ns = 0
+    for who in [SELF, CHILDREN] {
+        let u = usage(who)
+        ns += (u[0] + u[2]) * 1000000000 + (u[1] + u[3]) * 1000
+    }
+    ns
+}
+
+pub fn peak_kib() -> i64 {
+    usage(SELF)[4]
+}

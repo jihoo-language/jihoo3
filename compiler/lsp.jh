@@ -1,0 +1,3586 @@
+// A small language server (`jihoo lsp`): the Language Server Protocol over
+// stdin and stdout. It checks open documents with the compiler's own
+// loading, checking and diagnostics, finds definitions in the syntax trees
+// the loader builds, and formats documents with `format`.
+//
+// Each open document is checked as the root of a library (`check --lib`),
+// with the editor's unsaved text in place of the files on disk. Checking
+// waits until no more messages are pending, so a burst of edits is checked
+// once.
+
+import std.mem
+import std.sys
+import ast
+import check
+import diag
+import adjoint
+import erasure
+import format
+import interp
+import jihoo.json
+import lex
+import load
+import mir
+import os
+import parse
+import types
+import sema
+import target
+import timing
+
+type Json = json.Json
+type Diag = diag.Diag
+type Span = diag.Span
+
+// The protocol's error codes.
+const METHOD_NOT_FOUND: i64 = -32601
+const INVALID_PARAMS: i64 = -32602
+const NOT_INITIALIZED: i64 = -32002
+const REQUEST_FAILED: i64 = -32803
+
+struct Doc {
+    uri: String
+    path: String
+    text: String
+    version: Option(i64)
+    // Whether it changed since it was last checked.
+    dirty: bool
+    // The documents its last check published diagnostics to.
+    published: Vec(String)
+    // Byte range and message of each published length-field suggestion.
+    length_fixes: Vec((i64, i64, String))
+}
+
+struct Server {
+    workers: i64
+    search: Vec(String)
+    tgt: target.Target
+    freestanding: bool
+    version: String
+    docs: Vec(Doc)
+    // Positions count UTF-8 bytes when the client accepts it, otherwise
+    // UTF-16 code units, the protocol's default.
+    utf8: bool
+    diagnostic_versions: bool
+    initialized: bool
+    shutdown: bool
+    input: Input
+    // The check running in a child process, if any.
+    job: Option(Job)
+    // The members table of the last request, for the files it was made of.
+    uses: UsesCache
+}
+
+// `sema.member_uses` of a program, kept while the text of every file it
+// loaded stays the same: requests on an unchanged program (hover after
+// hover) lower it once.
+struct UsesCache {
+    key: u64
+    valid: bool
+    uses: Vec((Span, Span))
+}
+
+impl UsesCache {
+    fn new() -> UsesCache { UsesCache { key: 0, valid: false, uses: Vec((Span, Span)).new() } }
+
+    fn get(
+        inout self,
+        a: load.Ast,
+        sources: diag.Sources,
+        tgt: target.Target,
+        workers: i64
+    ) -> Vec((Span, Span)) {
+        // FNV-1a over the paths and texts of the loaded files.
+        var h: u64 = 14695981039346656037
+        for f in sources.files {
+            for part in [f.path.as_str(), f.text.as_str()] {
+                for i in 0..part.len {
+                    h = (h ^ part[i] as u64) *% 1099511628211
+                }
+                h = (h ^ 0xff) *% 1099511628211
+            }
+        }
+        if !self.valid || self.key != h {
+            self.uses = sema.member_uses(a, tgt, workers)
+            self.key = h
+            self.valid = true
+        }
+        self.uses.clone()
+    }
+}
+
+// A check of one document in a child process, which writes what to
+// publish (`{"messages": [...], "published": [...]}`) to a pipe and
+// exits, so that the server answers requests meanwhile.
+struct Job {
+    pid: i32
+    // The pipe's reading end.
+    fd: i32
+    uri: String
+    out: String
+}
+
+impl Job {
+    fn wait(self) {
+        var status: i32 = 0
+        // Retry EINTR so a signal cannot leave the child unreaped.
+        while sys.wait_raw(self.pid, &status) == -4 {}
+    }
+}
+
+// Standard input, buffered.
+struct Input {
+    buf: Vec(u8)
+    pos: i64
+    end: i64
+}
+
+impl Input {
+    // Reads more; false at the end of input.
+    fn fill(inout self) -> bool {
+        if self.pos == self.end {
+            self.pos = 0
+            self.end = 0
+        }
+        if self.end == self.buf.len() {
+            // Keep what is unread at the start, and grow if it fills the buffer.
+            let n = self.end - self.pos
+            for i in 0..n { self.buf[i] = self.buf[self.pos + i] }
+            self.pos = 0
+            self.end = n
+            if n == self.buf.len() {
+                for _ in 0..n { self.buf.push(0) }
+            }
+        }
+        let n = unsafe { sys.read_fd(0, &self.buf[self.end], self.buf.len() - self.end) }
+        if n <= 0 { return false }
+        self.end += n
+        true
+    }
+
+    fn line(inout self) -> Option(String) {
+        var s = String.new()
+        loop {
+            if self.pos == self.end && !self.fill() { return None }
+            let b = self.buf[self.pos]
+            self.pos += 1
+            if b == '\n' { break }
+            if b != '\r' { s.push(b) }
+        }
+        Some(s)
+    }
+
+    fn bytes(inout self, n: i64) -> Option(String) {
+        var s = String.with_capacity(n)
+        while s.len() < n {
+            if self.pos == self.end && !self.fill() { return None }
+            let take = min(n - s.len(), self.end - self.pos)
+            s.push_str(unsafe { make_str(&self.buf[self.pos], take) })
+            self.pos += take
+        }
+        Some(s)
+    }
+
+    // One message's content, or None at the end of input.
+    fn message(inout self) -> Option(String) {
+        var length = -1
+        loop {
+            let l = self.line()?
+            if l.is_empty() {
+                if length >= 0 { break }
+                continue
+            }
+            let lower = l.as_str()
+            if lower.len > 15 && ascii_lower(lower[0..15]) == "content-length:" {
+                match lower[15..].trim().parse_int() {
+                    Some(n) => length = n
+                    None => {}
+                }
+            }
+        }
+        self.bytes(length)
+    }
+
+    // Whether a message is already waiting.
+    fn pending(self) -> bool {
+        if self.pos < self.end { return true }
+        var p = sys.PollFd { fd: 0, events: 1, revents: 0 }
+        unsafe { sys.poll_raw(&p, 1, 0) > 0 }
+    }
+}
+
+fn ascii_lower(s: str) -> String {
+    var out = String.new()
+    for b in s {
+        out.push(if b >= 'A' && b <= 'Z' { b + 32 } else { b })
+    }
+    out
+}
+
+pub fn serve(
+    sink search: Vec(String),
+    tgt: target.Target,
+    freestanding: bool,
+    version: str,
+    workers: i64
+) -> i32 {
+    var s = Server {
+        workers,
+        search: search,
+        tgt: tgt,
+        freestanding,
+        version: version.to_string(),
+        docs: Vec(Doc).new(),
+        utf8: false,
+        diagnostic_versions: false,
+        initialized: false,
+        shutdown: false,
+        input: Input { buf: Vec(u8).filled(65536, 0), pos: 0, end: 0 },
+        job: None
+        uses: UsesCache.new()
+    }
+    loop {
+        // Between messages, keep checking dirty documents. With a job
+        // running, wait for the client or for the job's pipe.
+        while !s.input.pending() {
+            if s.check_dirty() { continue }
+            let Some(job) = s.job else { break }
+            var ps = [
+                sys.PollFd { fd: 0, events: 1, revents: 0 },
+                sys.PollFd { fd: job.fd, events: 1, revents: 0 }
+            ]
+            if unsafe { sys.poll_raw(&ps[0], 2, -1) } < 0 { continue }
+            // A pending edit can make the job's result stale.
+            if ps[0].revents != 0 { break }
+            if ps[1].revents != 0 { s.read_job() }
+        }
+        let Some(text) = s.input.message() else {
+            s.cancel_job()
+            return 1
+        }
+        match json.parse(text.as_str()) {
+            Some(m) => {
+                let method = m.at(["method"]).str_or("")
+                if method == "exit" {
+                    s.cancel_job()
+                    return if s.shutdown { 0 } else { 1 }
+                }
+                s.handle(m, method.as_str())
+            }
+            None => send(json.obj().with("jsonrpc", json.text("2.0")).with("id", Json.Null).with(
+                "error",
+                json.obj().with("code", json.int(-32700)).with("message", json.text("parse error"))
+            ))
+        }
+    }
+}
+
+fn send(m: Json) {
+    let body = m.to_text()
+    var out = String.from("Content-Length: ")
+    body.len().show(&out)
+    out.push_str("\r\n\r\n")
+    out.push_str(body.as_str())
+    sys.write_fd(1, out.as_str())
+}
+
+fn reply(id: Json, sink result: Json) {
+    send(json.obj().with("jsonrpc", json.text("2.0")).with("id", id.clone()).with("result", result))
+}
+
+fn reply_error(id: Json, code: i64, msg: str) {
+    send(json.obj().with("jsonrpc", json.text("2.0")).with("id", id.clone()).with(
+        "error",
+        json.obj().with("code", json.int(code)).with("message", json.text(msg))
+    ))
+}
+
+fn notification(method: str, sink params: Json) -> Json {
+    json.obj().with("jsonrpc", json.text("2.0")).with("method", json.text(method)).with(
+        "params",
+        params
+    )
+}
+
+fn document_version(document: Json) -> Option(i64) {
+    let Some(version) = document.get("version") else { return None }
+    match version {
+        Num(n) => n.as_str().parse_int()
+        _ => None
+    }
+}
+
+impl Server {
+    fn handle(inout self, m: Json, method: str) {
+        // The members cache, lent to the request for its duration.
+        var cache = mem.replace(&self.uses, UsesCache.new())
+        self.respond(m, method, &cache)
+        self.uses = cache
+    }
+
+    fn respond(inout self, m: Json, method: str, inout cache: UsesCache) {
+        let id = m.at(["id"])
+        let request = m.get("id").is_some()
+        let params = m.at(["params"])
+        if method == "initialize" {
+            self.utf8 = false
+            match params.at(["capabilities", "general", "positionEncodings"]) {
+                Arr(encodings) => {
+                    for e in encodings {
+                        if e.str_or("") == "utf-8" { self.utf8 = true }
+                    }
+                }
+                _ => {}
+            }
+            self.diagnostic_versions = match params.at([
+                "capabilities", "textDocument", "publishDiagnostics", "versionSupport"
+            ]) {
+                Bool(supported) => supported
+                _ => false
+            }
+            self.initialized = true
+            let rename = match params.at(
+                ["capabilities", "textDocument", "rename", "prepareSupport"]
+            ) {
+                Bool(true) => json.obj().with("prepareProvider", Json.Bool(true))
+                _ => Json.Bool(true)
+            }
+            let caps = json.obj().with("positionEncoding", json.text(if self.utf8 {
+                "utf-8"
+            } else {
+                "utf-16"
+            })).with(
+                "textDocumentSync",
+                json.obj().with("openClose", Json.Bool(true)).with("change", json.int(1)).with(
+                    "save",
+                    json.obj().with("includeText", Json.Bool(false))
+                )
+            ).with("definitionProvider", Json.Bool(true)).with(
+                "hoverProvider",
+                Json.Bool(true)
+            ).with("documentFormattingProvider", Json.Bool(true)).with(
+                "referencesProvider",
+                Json.Bool(true)
+            ).with("renameProvider", rename).with(
+                "codeActionProvider",
+                Json.Bool(true)
+            ).with(
+                "documentHighlightProvider",
+                Json.Bool(true)
+            ).with("inlayHintProvider", Json.Bool(true)).with(
+                "signatureHelpProvider",
+                json.obj().with("triggerCharacters", Json.Arr(two_texts("(", ",")))
+            ).with(
+                "completionProvider",
+                json.obj().with("triggerCharacters", Json.Arr(vec_of(json.text("."))))
+            ).with(
+                "documentSymbolProvider",
+                Json.Bool(true)
+            )
+            reply(id, json.obj().with("capabilities", caps).with(
+                "serverInfo",
+                json.obj().with("name", json.text("jihoo")).with("version", json.text(
+                    self.version.as_str()
+                ))
+            ))
+            return
+        }
+        if !self.initialized {
+            if request { reply_error(id, NOT_INITIALIZED, "the server is not initialized") }
+            return
+        }
+        if method == "shutdown" {
+            self.shutdown = true
+            self.cancel_job()
+            reply(id, Json.Null)
+        } else if method == "textDocument/didOpen" {
+            // A check running now would publish for the old text.
+            self.cancel_job()
+            let document = params.at(["textDocument"])
+            let uri = document.at(["uri"]).str_or("")
+            let text = document.at(["text"]).str_or("")
+            self.invalidate_length_fixes()
+            self.close(uri.as_str())
+            self.docs.push(Doc {
+                path: uri_path(uri.as_str()),
+                uri: uri,
+                text: text,
+                version: document_version(document),
+                dirty: true,
+                published: Vec(String).new(),
+                length_fixes: Vec((i64, i64, String)).new()
+            })
+        } else if method == "textDocument/didChange" {
+            // A check running now would publish for the old text.
+            self.cancel_job()
+            let document = params.at(["textDocument"])
+            let uri = document.at(["uri"]).str_or("")
+            // Full synchronization: the last change is the whole text.
+            match params.at(["contentChanges"]) {
+                Arr(changes) => if changes.len() > 0 {
+                    let Some(i) = self.doc(uri.as_str()) else { return }
+                    let text = changes[changes.len() - 1].at(["text"]).str_or("")
+                    self.invalidate_length_fixes()
+                    self.docs[i].text = text
+                    self.docs[i].version = document_version(document)
+                    self.docs[i].dirty = true
+                }
+                _ => {}
+            }
+        } else if method == "textDocument/didSave" {
+            // A check running now would publish for the old text.
+            self.cancel_job()
+            // Other documents may import the saved one.
+            for i in 0..self.docs.len() {
+                self.docs[i].dirty = true
+                self.docs[i].length_fixes.clear()
+            }
+        } else if method == "textDocument/didClose" {
+            // A check running now would publish for the old text.
+            self.cancel_job()
+            let uri = params.at(["textDocument", "uri"]).str_or("")
+            if self.doc(uri.as_str()).is_some() { self.invalidate_length_fixes() }
+            self.close(uri.as_str())
+        } else if method == "textDocument/definition" {
+            let uri = params.at(["textDocument", "uri"]).str_or("")
+            let line = params.at(["position", "line"]).int_or(-1)
+            let character = params.at(["position", "character"]).int_or(-1)
+            match self.doc(uri.as_str()) {
+                Some(i) => {
+                    let found = self.definition(i, line, character, &cache)
+                    reply(id, found)
+                }
+                None => reply(id, Json.Null)
+            }
+        } else if method == "textDocument/hover" {
+            let uri = params.at(["textDocument", "uri"]).str_or("")
+            let line = params.at(["position", "line"]).int_or(-1)
+            let character = params.at(["position", "character"]).int_or(-1)
+            match self.doc(uri.as_str()) {
+                Some(i) => {
+                    let found = self.hover(i, line, character, &cache)
+                    reply(id, found)
+                }
+                None => reply(id, Json.Null)
+            }
+        } else if method == "textDocument/references" {
+            let uri = params.at(["textDocument", "uri"]).str_or("")
+            let line = params.at(["position", "line"]).int_or(-1)
+            let character = params.at(["position", "character"]).int_or(-1)
+            let declaration = match params.at(["context", "includeDeclaration"]) {
+                Bool(b) => b
+                _ => false
+            }
+            match self.doc(uri.as_str()) {
+                Some(i) => {
+                    let found = self.references(i, line, character, declaration, &cache)
+                    reply(id, found)
+                }
+                None => reply(id, Json.Null)
+            }
+        } else if method == "textDocument/codeAction" {
+            let uri = params.at(["textDocument", "uri"]).str_or("")
+            match self.doc(uri.as_str()) {
+                Some(i) => {
+                    let actions = self.code_actions(
+                        i,
+                        uri.as_str(),
+                        params.at(["range"]),
+                        params.at(["context", "diagnostics"])
+                    )
+                    reply(id, actions)
+                }
+                None => reply(id, Json.Null)
+            }
+        } else if method == "textDocument/documentHighlight" {
+            let uri = params.at(["textDocument", "uri"]).str_or("")
+            let line = params.at(["position", "line"]).int_or(-1)
+            let character = params.at(["position", "character"]).int_or(-1)
+            match self.doc(uri.as_str()) {
+                Some(i) => {
+                    let found = self.highlights(i, line, character, &cache)
+                    reply(id, found)
+                }
+                None => reply(id, Json.Null)
+            }
+        } else if method == "textDocument/inlayHint" {
+            let uri = params.at(["textDocument", "uri"]).str_or("")
+            match self.doc(uri.as_str()) {
+                Some(i) => {
+                    let hints = self.inlay_hints(i, params.at(["range"]))
+                    reply(id, hints)
+                }
+                None => reply(id, Json.Null)
+            }
+        } else if method == "textDocument/signatureHelp" {
+            let uri = params.at(["textDocument", "uri"]).str_or("")
+            let line = params.at(["position", "line"]).int_or(-1)
+            let character = params.at(["position", "character"]).int_or(-1)
+            match self.doc(uri.as_str()) {
+                Some(i) => {
+                    let help = self.signature_help(i, line, character, &cache)
+                    reply(id, help)
+                }
+                None => reply(id, Json.Null)
+            }
+        } else if method == "textDocument/completion" {
+            let uri = params.at(["textDocument", "uri"]).str_or("")
+            let line = params.at(["position", "line"]).int_or(-1)
+            let character = params.at(["position", "character"]).int_or(-1)
+            match self.doc(uri.as_str()) {
+                Some(i) => {
+                    let items = self.completion(i, line, character)
+                    reply(id, items)
+                }
+                None => reply(id, Json.Null)
+            }
+        } else if method == "textDocument/prepareRename" {
+            let uri = params.at(["textDocument", "uri"]).str_or("")
+            let line = params.at(["position", "line"]).int_or(-1)
+            let character = params.at(["position", "character"]).int_or(-1)
+            match self.doc(uri.as_str()) {
+                Some(i) => reply(id, self.prepare_rename(i, line, character, &cache))
+                None => reply(id, Json.Null)
+            }
+        } else if method == "textDocument/rename" {
+            let uri = params.at(["textDocument", "uri"]).str_or("")
+            let line = params.at(["position", "line"]).int_or(-1)
+            let character = params.at(["position", "character"]).int_or(-1)
+            let new_name = params.at(["newName"]).str_or("")
+            match self.doc(uri.as_str()) {
+                Some(i) => match self.rename(i, line, character, new_name.as_str(), &cache) {
+                    Ok(edit) => reply(id, edit)
+                    Err(m) => reply_error(id, REQUEST_FAILED, ("cannot rename: " + m).as_str())
+                }
+                None => reply_error(id, INVALID_PARAMS, "the document is not open")
+            }
+        } else if method == "textDocument/documentSymbol" {
+            let uri = params.at(["textDocument", "uri"]).str_or("")
+            match self.doc(uri.as_str()) {
+                Some(i) => {
+                    let symbols = self.symbols(i)
+                    reply(id, symbols)
+                }
+                None => reply_error(id, INVALID_PARAMS, "the document is not open")
+            }
+        } else if method == "textDocument/formatting" {
+            let uri = params.at(["textDocument", "uri"]).str_or("")
+            match self.doc(uri.as_str()) {
+                Some(i) => {
+                    let edits = self.formatting(i)
+                    reply(id, edits)
+                }
+                None => reply_error(id, INVALID_PARAMS, "the document is not open")
+            }
+        } else if request {
+            reply_error(id, METHOD_NOT_FOUND, ("unsupported request " + method).as_str())
+        }
+    }
+
+    fn doc(self, uri: str) -> Option(i64) {
+        for i, d in self.docs {
+            if d.uri == uri { return Some(i) }
+        }
+        None
+    }
+
+    // Forgets a document and the diagnostics its checks published.
+    fn close(inout self, uri: str) {
+        match self.doc(uri) {
+            Some(i) => {
+                let published = self.docs[i].published.clone()
+                for u in published {
+                    let clear = self.diagnostic_notification(u.as_str(), Vec(Json).new())
+                    self.publish_diagnostics(clear)
+                }
+                let _ = self.docs.remove(i)
+            }
+            None => {}
+        }
+    }
+
+    fn overlay(self) -> Map(String, String) {
+        var m = Map(String, String).new()
+        for d in self.docs {
+            m.insert(load.file_key(d.path.as_str()), d.text.clone())
+        }
+        m
+    }
+
+    // An overlay change can add or remove a method in another document.
+    // Recheck the documents whose published fixes depended on that lookup.
+    fn invalidate_length_fixes(inout self) {
+        for i in 0..self.docs.len() {
+            if !self.docs[i].length_fixes.is_empty() {
+                self.docs[i].length_fixes.clear()
+                self.docs[i].dirty = true
+            }
+        }
+    }
+
+    // Starts a check, or completes one synchronously if the worker could
+    // not start. Returns true when a dirty document was picked up.
+    fn check_dirty(inout self) -> bool {
+        if self.shutdown || self.job.is_some() { return false }
+        for i in 0..self.docs.len() {
+            if self.docs[i].dirty {
+                self.docs[i].dirty = false
+                self.start_job(i)
+                return true
+            }
+        }
+        false
+    }
+
+    // Forks a child that checks document `i` and writes the result to a
+    // pipe. Where `fork` fails, the check runs here.
+    fn start_job(inout self, i: i64) {
+        var fds = [0 as i32; 2]
+        if sys.pipe_raw(&fds) < 0 {
+            self.publish(self.check(i), self.docs[i].uri.clone())
+            return
+        }
+        // All compiler workers have joined before the server starts a job.
+        let pid = unsafe { sys.fork_raw() }
+        if pid < 0 {
+            sys.close_raw(fds[0])
+            sys.close_raw(fds[1])
+            self.publish(self.check(i), self.docs[i].uri.clone())
+            return
+        }
+        if pid == 0 {
+            sys.close_raw(fds[0])
+            let (messages, published) = self.check(i)
+            var ps = Vec(Json).new()
+            for u in published { ps.push(json.text(u.as_str())) }
+            let result = json.obj().with("messages", Json.Arr(messages)).with(
+                "published",
+                Json.Arr(ps)
+            ).to_text()
+            sys.write_fd(fds[1], result.as_str())
+            // Exit without running cleanup inherited from the server.
+            os.exit_child()
+        }
+        sys.close_raw(fds[1])
+        self.job = Some(Job {
+            pid: pid as i32,
+            fd: fds[0],
+            uri: self.docs[i].uri.clone(),
+            out: String.new()
+        })
+    }
+
+    // Reads what the running check wrote; at its end, publishes it.
+    fn read_job(inout self) {
+        let Some(j) = mem.replace(&self.job, None) else { return }
+        var j = j
+        var buf = [0 as u8; 65536]
+        let n = unsafe { sys.read_fd(j.fd, &buf[0], 65536) }
+        if n > 0 {
+            for k in 0..n { j.out.push(buf[k]) }
+            self.job = Some(j)
+            return
+        }
+        sys.close_raw(j.fd)
+        j.wait()
+        match json.parse(j.out.as_str()) {
+            Some(r) => {
+                var messages = Vec(Json).new()
+                match r.at(["messages"]) {
+                    Arr(ms) => messages = ms.clone()
+                    _ => {}
+                }
+                var published = Vec(String).new()
+                match r.at(["published"]) {
+                    Arr(us) => {
+                        for u in us { published.push(u.str_or("")) }
+                    }
+                    _ => {}
+                }
+                self.publish((messages, published), j.uri)
+            }
+            // The check failed without a result (it crashed): check
+            // again next time the document changes.
+            None => {}
+        }
+    }
+
+    // Stops the running check, whose result would be stale; its document
+    // is checked again.
+    fn cancel_job(inout self) {
+        let Some(j) = mem.replace(&self.job, None) else { return }
+        os.cancel_child(j.pid)
+        j.wait()
+        sys.close_raw(j.fd)
+        for i in 0..self.docs.len() {
+            if self.docs[i].uri == j.uri { self.docs[i].dirty = true }
+        }
+    }
+
+    // Sends a check's notifications and records where it published.
+    fn publish(inout self, sink result: (Vec(Json), Vec(String)), uri: String) {
+        let (messages, published) = result
+        for m in messages { self.publish_diagnostics(m) }
+        for i in 0..self.docs.len() {
+            if self.docs[i].uri == uri { self.docs[i].published = published.clone() }
+        }
+    }
+
+    fn publish_diagnostics(inout self, message: Json) {
+        send(message)
+        let uri = message.at(["params", "uri"]).str_or("")
+        let Some(i) = self.doc(uri.as_str()) else { return }
+        let text = self.docs[i].text.as_str()
+        var fixes = Vec((i64, i64, String)).new()
+        match message.at(["params", "diagnostics"]) {
+            Arr(ds) => for d in ds {
+                let Some(message) = length_message(d) else { continue }
+                let Some((lo, hi)) = self.fix_range(text, d.at(["range"])) else { continue }
+                fixes.push((lo, hi, message))
+            }
+            _ => {}
+        }
+        self.docs[i].length_fixes = fixes
+    }
+
+    // A check uses the target's version from its snapshot of the open documents.
+    fn diagnostic_notification(self, uri: str, sink diagnostics: Vec(Json)) -> Json {
+        var params = json.obj().with("uri", json.text(uri)).with(
+            "diagnostics",
+            Json.Arr(diagnostics)
+        )
+        if self.diagnostic_versions {
+            match self.doc(uri).and_then(fn(i) { self.docs[i].version }) {
+                Some(version) => params = params.with("version", json.int(version))
+                None => {}
+            }
+        }
+        notification("textDocument/publishDiagnostics", params)
+    }
+
+    // Checks a document: the notifications that publish its diagnostics,
+    // grouped by the document each belongs to, and those documents.
+    fn check(self, i: i64) -> (Vec(Json), Vec(String)) {
+        // Imports use the last opened document for each overlay key. The
+        // checked document supplies its own text even if it has an alias.
+        var targets = Map(String, i64).new()
+        for j, d in self.docs {
+            if j != i { targets.insert(load.file_key(d.path.as_str()), j); }
+        }
+        let path = self.docs[i].path.as_str()
+        targets.insert(load.file_key(path), i)
+        var overlay = Map(String, String).new()
+        for key in targets.keys() {
+            let j = targets.get(key).unwrap()
+            overlay.insert(key.clone(), self.docs[j].text.clone())
+        }
+        var sources = diag.Sources.new()
+        let errors = self.diagnostics(path, &sources, overlay)
+        var uris = Vec(String).new()
+        var lists = Vec(Vec(Json)).new()
+        for d in errors {
+            let place = where_shown(d, path, sources)
+            if place.file as i64 >= sources.files.len() { continue }
+            let uri = self.diagnostic_uri(sources.files[place.file as i64].path.as_str(), targets)
+            var at = -1
+            for j, u in uris {
+                if u == uri { at = j }
+            }
+            if at < 0 {
+                uris.push(uri.clone())
+                lists.push(Vec(Json).new())
+                at = uris.len() - 1
+            }
+            lists[at].push(self.lsp_diagnostic(d, place, sources, targets))
+        }
+        // The document itself is always published, so fixed errors go away.
+        let own = self.docs[i].uri.clone()
+        var has_own = false
+        for u in uris {
+            if u == own { has_own = true }
+        }
+        if !has_own {
+            uris.push(own)
+            lists.push(Vec(Json).new())
+        }
+        // Clear the documents the previous check published to.
+        var out = Vec(Json).new()
+        for u in self.docs[i].published {
+            var still = false
+            for v in uris {
+                if v == u { still = true }
+            }
+            if !still {
+                out.push(self.diagnostic_notification(u.as_str(), Vec(Json).new()))
+            }
+        }
+        for j, u in uris {
+            out.push(self.diagnostic_notification(u.as_str(), lists[j].clone()))
+        }
+        (out, uris)
+    }
+
+    // The errors of checking `path` as a library, each on its own.
+    fn diagnostics(
+        self, path: str, inout sources: diag.Sources, sink overlay: Map(String, String)
+    ) -> Vec(Diag) {
+        let result = analyze(
+            path,
+            self.search.clone(),
+            self.tgt,
+            self.freestanding,
+            self.workers,
+            &sources,
+            overlay
+        )
+        var out = Vec(Diag).new()
+        match result {
+            Ok(_) => {}
+            Err(d) => {
+                var d = d
+                let more = mem.take(&d.more)
+                out.push(d)
+                for m in more.into_iter() { out.push(m) }
+            }
+        }
+        out
+    }
+
+    // Use the URI whose text supplied this source, or the disk file's URI.
+    fn diagnostic_uri(self, path: str, targets: Map(String, i64)) -> String {
+        match targets.get(path) {
+            Some(i) => return self.docs[i].uri.clone()
+            None => {}
+        }
+        let key = load.file_key(path)
+        match targets.get(key) {
+            Some(i) => self.docs[i].uri.clone()
+            None => file_uri(key.as_str())
+        }
+    }
+
+    fn diagnostic_location(
+        self,
+        span: Span,
+        sources: diag.Sources,
+        targets: Map(String, i64)
+    ) -> Json {
+        let uri = self.diagnostic_uri(sources.files[span.file as i64].path.as_str(), targets)
+        self.location_at_uri(span, sources, uri.as_str())
+    }
+
+    fn lsp_diagnostic(
+        self,
+        d: Diag,
+        place: Span,
+        sources: diag.Sources,
+        targets: Map(String, i64)
+    ) -> Json {
+        var related = Vec(Json).new()
+        var msg = d.msg.clone()
+        if place.file != d.span.file || place.lo != d.span.lo {
+            related.push(
+                json.obj().with("location", self.diagnostic_location(d.span, sources, targets)).with(
+                    "message",
+                    json.text("the error is here")
+                )
+            )
+        }
+        for n in d.notes {
+            match n.span {
+                Some(sp) => {
+                    if (sp.file as i64) < sources.files.len() {
+                        related.push(
+                            json.obj().with(
+                                "location",
+                                self.diagnostic_location(sp, sources, targets)
+                            ).with(
+                                "message",
+                                json.text(n.msg.as_str())
+                            )
+                        )
+                    }
+                }
+                None => {
+                    msg.push_str("\n")
+                    msg.push_str(n.msg.as_str())
+                }
+            }
+        }
+        var j = json.obj().with("range", self.range(place, sources)).with("severity", json.int(1)).with(
+            "source",
+            json.text("jihoo")
+        ).with("message", json.text(msg.as_str()))
+        if related.len() > 0 { j = j.with("relatedInformation", Json.Arr(related)) }
+        j
+    }
+
+    fn location(self, span: Span, sources: diag.Sources) -> Json {
+        let uri = path_uri(sources.files[span.file as i64].path.as_str())
+        self.location_at_uri(span, sources, uri.as_str())
+    }
+
+    fn location_at_uri(self, span: Span, sources: diag.Sources, uri: str) -> Json {
+        json.obj().with("uri", json.text(uri)).with("range", self.range(span, sources))
+    }
+
+    fn range(self, span: Span, sources: diag.Sources) -> Json {
+        let text = sources.files[span.file as i64].text.as_str()
+        let lo = min(span.lo as i64, text.len)
+        let hi = max(lo, min(span.hi as i64, text.len))
+        self.byte_range(text, lo, hi)
+    }
+
+    fn byte_range(self, text: str, lo: i64, hi: i64) -> Json {
+        json.obj().with("start", self.position(text, lo)).with("end", self.position(text, hi))
+    }
+
+    // The protocol position of a byte offset.
+    fn position(self, text: str, offset: i64) -> Json {
+        let (line, prefix) = line_prefix(text, offset)
+        json.obj().with("line", json.int(line)).with("character", json.int(self.units(prefix)))
+    }
+
+    // The length of `s` in the client's position units.
+    fn units(self, s: str) -> i64 {
+        if self.utf8 { return s.len }
+        var n = 0
+        var i = 0
+        while i < s.len {
+            let k = diag.utf8_at(s, i)
+            if k == 4 {
+                n += 2
+                i += 4
+            } else if k > 0 {
+                n += 1
+                i += k
+            } else {
+                n += 1
+                i -= k
+            }
+        }
+        n
+    }
+
+    // The byte offset of a protocol position, clamped to its line.
+    fn offset(self, text: str, line: i64, character: i64) -> i64 {
+        let (offset, _) = self.position_offset(text, line, character)
+        offset
+    }
+
+    // The byte offset and whether the position maps exactly to a character boundary.
+    fn position_offset(self, text: str, line: i64, character: i64) -> (i64, bool) {
+        var i = 0
+        var l = 0
+        while l < line && i < text.len {
+            if is_line_break(text[i]) {
+                l += 1
+                i = after_line_break(text, i)
+            } else { i += 1 }
+        }
+        var units = 0
+        while i < text.len && !is_line_break(text[i]) && units < character {
+            let k = diag.utf8_at(text, i)
+            let size = if k > 0 { k } else { 0 - k }
+            units += if self.utf8 { size } else if k == 4 { 2 } else { 1 }
+            i += size
+        }
+        (i, l == line && units == character)
+    }
+
+    fn formatting(self, i: i64) -> Json {
+        let d = self.docs[i]
+        match format.source(0, d.text.as_str(), format.DEFAULT_WIDTH) {
+            Ok(formatted) => {
+                if formatted == d.text { return Json.Arr(Vec(Json).new()) }
+                // One edit replacing the whole document.
+                let text = d.text.as_str()
+                let range = json.obj().with("start", json.obj().with("line", json.int(0)).with(
+                    "character",
+                    json.int(0)
+                )).with("end", self.position(text, text.len))
+                var edits = Vec(Json).new()
+                edits.push(json.obj().with("range", range).with("newText", json.text(
+                    formatted.as_str()
+                )))
+                Json.Arr(edits)
+            }
+            // Syntax errors are reported as diagnostics; nothing changes.
+            Err(_) => Json.Null
+        }
+    }
+
+    // The outline of a document, from its own syntax tree (so without
+    // checking it, or loading its imports): its items as `DocumentSymbol`s,
+    // with their fields, variants and methods inside them. Null when it
+    // does not parse.
+    fn symbols(self, i: i64) -> Json {
+        let text = self.docs[i].text.as_str()
+        let toks = match lex.lex(0, text) {
+            Ok(t) => t
+            Err(_) => return Json.Null
+        }
+        let m = match parse.parse_module(0, toks) {
+            Ok(m) => m
+            Err(_) => return Json.Null
+        }
+        var out = Vec(Json).new()
+        for it in m.items {
+            match self.item_symbol(text, it) {
+                Some(s) => out.push(s)
+                None => {}
+            }
+            for g in generated_names(it) {
+                out.push(self.symbol(text, g.name.as_str(), 12, g.span, Vec(Json).new()))
+            }
+        }
+        Json.Arr(out)
+    }
+
+    fn item_symbol(self, text: str, it: ast.Item) -> Option(Json) {
+        var children = Vec(Json).new()
+        // Protocol `SymbolKind`s.
+        let (name, kind) = match it.kind {
+            Fn(f) => (f.name.clone(), 12)
+            Struct(st) => {
+                for f in st.fields {
+                    children.push(self.symbol(text, f.name.as_str(), 8, f.span, Vec(Json).new()))
+                }
+                (st.name.clone(), 23)
+            }
+            Enum(e) => {
+                for v in e.variants {
+                    children.push(self.symbol(text, v.name.as_str(), 22, v.span, Vec(Json).new()))
+                }
+                (e.name.clone(), 10)
+            }
+            Trait(t) => {
+                for x in t.items {
+                    match self.item_symbol(text, x) {
+                        Some(s) => children.push(s)
+                        None => {}
+                    }
+                }
+                (t.name.clone(), 11)
+            }
+            Impl(im) => {
+                for x in im.items {
+                    match self.item_symbol(text, x) {
+                        Some(s) => children.push(s)
+                        None => {}
+                    }
+                }
+                // `impl Show for Point`, as written.
+                var n = String.from("impl ")
+                match im.trait_ {
+                    Some(t) => {
+                        n.push_str(source_text(text, t.span))
+                        n.push_str(" for ")
+                    }
+                    None => {}
+                }
+                n.push_str(source_text(text, im.self_ty.span))
+                (n, 19)
+            }
+            Const(c) => (c.name.clone(), 14)
+            Static(c) => (c.name.clone(), 13)
+            TypeAlias(n, _) => (n.clone(), 26)
+            TypeFamily(f) => (f.name.clone(), 26)
+            Import(_) => return None
+        }
+        // Methods are functions in an impl or trait; that is where they
+        // are shown, so the kind stays.
+        Some(self.symbol(text, name.as_str(), kind, it.span, children))
+    }
+
+    // A `DocumentSymbol`: its whole span, and the first `name` in it as
+    // the part to select (the start for an impl).
+    fn symbol(self, text: str, name: str, kind: i64, span: Span, sink children: Vec(Json)) -> Json {
+        let lo = min(span.lo as i64, text.len)
+        let hi = max(lo, min(span.hi as i64, text.len))
+        var at = lo
+        var found = false
+        var j = lo
+        while !found && j + name.len <= hi {
+            if text[j..j + name.len] == name && (j == 0 || !word(text[j - 1])) &&
+                (j + name.len == text.len || !word(text[j + name.len])) {
+                at = j
+                found = true
+            }
+            j += 1
+        }
+        let sel_hi = if found { at + name.len } else { lo }
+        var s = json.obj().with("name", json.text(name)).with("kind", json.int(kind)).with(
+            "range",
+            json.obj().with("start", self.position(text, lo)).with("end", self.position(text, hi))
+        ).with(
+            "selectionRange",
+            json.obj().with("start", self.position(text, at)).with("end", self.position(
+                text,
+                sel_hi
+            ))
+        )
+        if children.len() > 0 { s = s.with("children", Json.Arr(children)) }
+        s
+    }
+
+    // The definitions of the name at a position: a `Location`, an array
+    // of them, or null.
+    fn definition(self, i: i64, line: i64, character: i64, inout cache: UsesCache) -> Json {
+        let d = self.docs[i]
+        let offset = self.offset(d.text.as_str(), line, character)
+        var sources = diag.Sources.new()
+        let overlay = self.overlay()
+        let a = match load.load_with(
+            d.path.as_str(),
+            load.default_search(self.search.clone()),
+            self.tgt.name(),
+            &sources,
+            self.freestanding,
+            overlay
+        ) {
+            Ok(a) => a
+            Err(_) => return Json.Null
+        }
+        let uses = cache.get(a, sources, self.tgt, self.workers)
+        var found = typed_members(a, sources, uses, offset)
+        if found.len() == 0 { found = resolve(a, sources, offset) }
+        var locations = Vec(Json).new()
+        for sp in found {
+            locations.push(self.location(sp, sources))
+        }
+        if locations.len() == 0 { return Json.Null }
+        if locations.len() == 1 { return locations[0].clone() }
+        Json.Arr(locations)
+    }
+}
+
+impl Server {
+    // What the name at a position is: a local's or parameter's type, as
+    // the compiler inferred it (one per generic instance), or the
+    // declaration of an item, field or method, with the comment above it.
+    fn hover(self, i: i64, line: i64, character: i64, inout cache: UsesCache) -> Json {
+        let d = self.docs[i]
+        let offset = self.offset(d.text.as_str(), line, character)
+        var sources = diag.Sources.new()
+        let overlay = self.overlay()
+        let a = match load.load_with(
+            d.path.as_str(),
+            load.default_search(self.search.clone()),
+            self.tgt.name(),
+            &sources,
+            self.freestanding,
+            overlay
+        ) {
+            Ok(a) => a
+            Err(_) => return Json.Null
+        }
+        let uses = cache.get(a, sources, self.tgt, self.workers)
+        var found = typed_members(a, sources, uses, offset)
+        if found.len() == 0 { found = resolve(a, sources, offset) }
+        if found.len() == 0 { return Json.Null }
+        let Some((name, at)) = word_at(sources, a, offset) else { return Json.Null }
+        // The types of locals, from the program as sema lowered it.
+        var reports = Vec(interp.Report).new()
+        let prog = sema.compile(
+            a,
+            self.tgt,
+            true,
+            true,
+            target.Codegen.default(),
+            false,
+            self.workers,
+            &reports
+        ).ok()
+        var parts = Vec(String).new()
+        for sp in found {
+            var tys = Vec(String).new()
+            match &prog {
+                Some(p) => tys = local_types(p, sp, name.as_str())
+                None => {}
+            }
+            if tys.len() > 0 {
+                var s = String.from("```jihoo\n")
+                for k, t in tys {
+                    if k > 0 { s.push('\n') }
+                    s.push_str(name.as_str())
+                    s.push_str(": ")
+                    s.push_str(t.as_str())
+                }
+                s.push_str("\n```")
+                parts.push(s)
+            } else {
+                let decl = match generated_at(a, sp) {
+                    Some((f, public, g)) => "```jihoo\n" +
+                        generated_signature(a, sources, f, public, g).as_str() + "\n```"
+                    None => declaration(sources, sp)
+                }
+                if decl.len() > 0 { parts.push(decl) }
+            }
+        }
+        if parts.len() == 0 { return Json.Null }
+        var value = String.new()
+        for k, p in parts {
+            if k > 0 { value.push_str("\n\n---\n\n") }
+            value.push_str(p.as_str())
+        }
+        json.obj().with(
+            "contents",
+            json.obj().with("kind", json.text("markdown")).with("value", json.text(value.as_str()))
+        ).with("range", self.range(at, sources))
+    }
+}
+
+struct ReferenceSites {
+    origin: Span
+    uses: Vec(Span)
+    declarations: Vec(Span)
+    std_files: Vec(u32)
+}
+
+impl Server {
+    // The uses of what the name at a position stands for, as `Location`s,
+    // with its declarations if asked: the members the compiler resolved to
+    // it, in every loaded file, and the names of the document that resolve
+    // to it as go to definition resolves them.
+    fn references(
+        self,
+        i: i64,
+        line: i64,
+        character: i64,
+        declaration: bool,
+        inout cache: UsesCache
+    ) -> Json {
+        var sources = diag.Sources.new()
+        let offset = self.offset(self.docs[i].text.as_str(), line, character)
+        let Some(sites) = self.find_references(i, offset, &sources, &cache) else {
+            return Json.Null
+        }
+        var locations = Vec(Json).new()
+        for sp in sites.uses {
+            if !declaration && has_span(sites.declarations, sp) { continue }
+            locations.push(self.location(sp, sources))
+        }
+        if declaration {
+            for sp in sites.declarations {
+                if !has_span(sites.uses, sp) { locations.push(self.location(sp, sources)) }
+            }
+        }
+        Json.Arr(locations)
+    }
+
+    // Finds the name at the offset, its uses and declarations, and which of
+    // the files loaded into `sources` belong to the standard library.
+    fn find_references(
+        self,
+        i: i64,
+        offset: i64,
+        inout sources: diag.Sources,
+        inout cache: UsesCache
+    ) -> Option(ReferenceSites) {
+        let d = self.docs[i]
+        let overlay = self.overlay()
+        let a = match load.load_with(
+            d.path.as_str(),
+            load.default_search(self.search.clone()),
+            self.tgt.name(),
+            &sources,
+            self.freestanding,
+            overlay
+        ) {
+            Ok(a) => a
+            Err(_) => return None
+        }
+        let Some((name, origin)) = word_at(sources, a, offset) else { return None }
+        let uses = cache.get(a, sources, self.tgt, self.workers)
+        // Declarations by their names, however each was found.
+        let defs = names_in(sources, definitions(a, sources, uses, offset), name.as_str())
+        if defs.len() == 0 { return None }
+        var found = Vec(Span).new()
+        for u in uses {
+            if has_span(defs, narrow(sources, u.1, name.as_str())) { push_span(&found, u.0) }
+        }
+        let file = a.modules[a.root as i64].ast.file
+        let text = sources.files[file as i64].text.as_str()
+        match lex.lex(file, text) {
+            Ok(toks) => {
+                for k, t in toks {
+                    if t.tok != lex.Tok.Ident || t.text != name { continue }
+                    // A member of a value is the compiler's to resolve: its
+                    // uses are those above. `module.name` and `Type.name`
+                    // resolve as go to definition does.
+                    let member = k > 0 && toks[k - 1].tok == lex.Tok.Dot
+                    if member && (k < 2 || toks[k - 2].tok != lex.Tok.Ident ||
+                        !path_head(a, toks[k - 2].text.as_str())) { continue }
+                    let there = names_in(
+                        sources,
+                        definitions(a, sources, uses, t.span.lo as i64),
+                        name.as_str()
+                    )
+                    for x in there {
+                        if has_span(defs, x) { push_span(&found, t.span) }
+                    }
+                }
+            }
+            Err(_) => {}
+        }
+        var std_files = Vec(u32).new()
+        for m in a.modules {
+            if m.name == "std" || m.name.as_str().starts_with("std.") { std_files.push(m.ast.file) }
+        }
+        if defs.len() == 1 && generated_at(a, defs[0]).is_some() {
+            self.generated_references(a, name.as_str(), defs[0], &sources, &found)
+        }
+        Some(ReferenceSites {
+            origin: origin,
+            uses: found,
+            declarations: defs,
+            std_files: std_files
+        })
+    }
+
+    fn generated_references(
+        self,
+        a: load.Ast,
+        name: str,
+        def: Span,
+        inout sources: diag.Sources,
+        inout found: Vec(Span)
+    ) {
+        for i, m in a.modules {
+            if i as u32 == a.root || m.name.as_str().starts_with("std.") { continue }
+            inverse_uses(a, i as u32, sources, name, def, &found)
+        }
+        // An open importer may be outside the declaration's import graph.
+        let key = load.file_key(sources.files[def.file as i64].path.as_str())
+        let overlay = self.overlay()
+        for d in self.docs {
+            let doc_key = load.file_key(d.path.as_str())
+            var loaded = false
+            for m in a.modules {
+                if m.path == d.path || load.file_key(m.path.as_str()) == doc_key { loaded = true }
+            }
+            if loaded { continue }
+            var other = diag.Sources.new()
+            let Ok(program) = load.load_with(
+                d.path.as_str(), load.default_search(self.search.clone()), self.tgt.name(),
+                &other, self.freestanding, overlay
+            ) else { continue }
+            for m in program.modules {
+                if load.file_key(m.path.as_str()) != key { continue }
+                var target = def
+                target.file = m.ast.file
+                var sites = Vec(Span).new()
+                inverse_uses(program, program.root, other, name, target, &sites)
+                if sites.len() == 0 { break }
+                let file = sources.add(d.path.clone(), d.text.clone())
+                for sp in sites {
+                    push_span(&found, Span { file: file, lo: sp.lo, hi: sp.hi })
+                }
+                break
+            }
+        }
+    }
+
+    // The name and its range at the cursor, when rename can edit it.
+    fn prepare_rename(self, i: i64, line: i64, character: i64, inout cache: UsesCache) -> Json {
+        let (offset, exact) = self.position_offset(self.docs[i].text.as_str(), line, character)
+        if !exact { return Json.Null }
+        var sources = diag.Sources.new()
+        let Some(sites) = self.find_references(i, offset, &sources, &cache) else {
+            return Json.Null
+        }
+        let sp = sites.origin
+        if !has_span(sites.uses, sp) && !has_span(sites.declarations, sp) { return Json.Null }
+        for d in sites.declarations {
+            // An import can resolve to the start of the imported file without a name to edit.
+            if d.lo == d.hi || sites.std_files.contains(d.file) { return Json.Null }
+        }
+        for u in sites.uses {
+            if sites.std_files.contains(u.file) { return Json.Null }
+        }
+        let text = sources.files[sp.file as i64].text.as_str()
+        json.obj().with("range", self.range(sp, sources)).with("placeholder", json.text(
+            source_text(text, sp)
+        ))
+    }
+
+    // A `WorkspaceEdit` renaming what the name at a position stands for,
+    // its declarations and uses, or why it cannot: the new name is not a
+    // name, or is already in a document the rename changes (where it could
+    // capture or be captured), a use or declaration is in the standard
+    // library, or the program that checked does not check renamed.
+    fn rename(
+        self,
+        i: i64,
+        line: i64,
+        character: i64,
+        new_name: str,
+        inout cache: UsesCache
+    ) -> Result(Json, String) {
+        match lex.lex(0, new_name) {
+            Ok(toks) => if toks.len() != 2 || toks[0].tok != lex.Tok.Ident ||
+                toks[0].text != new_name {
+                return Err("`" + new_name + "` is not a name")
+            }
+            Err(_) => return Err("`" + new_name + "` is not a name")
+        }
+        var sources = diag.Sources.new()
+        let offset = self.offset(self.docs[i].text.as_str(), line, character)
+        let Some(sites) = self.find_references(i, offset, &sources, &cache) else {
+            return Err(String.from("there is nothing to rename here"))
+        }
+        var spans = sites.uses.clone()
+        for sp in sites.declarations { push_span(&spans, sp) }
+        // The files to change, in order of first edit, with their spans.
+        var files = Vec(u32).new()
+        for sp in spans {
+            var seen = false
+            for f in files {
+                if f == sp.file { seen = true }
+            }
+            if !seen { files.push(sp.file) }
+        }
+        var overlay = self.overlay()
+        var changes = json.obj()
+        for f in files {
+            let file = sources.files[f as i64]
+            if sites.std_files.contains(f) {
+                return Err("it is also declared or used in the standard library (" +
+                    file.path.as_str() + ")")
+            }
+            let text = file.text.as_str()
+            match lex.lex(f, text) {
+                Ok(toks) => {
+                    for t in toks {
+                        if t.tok == lex.Tok.Ident && t.text == new_name {
+                            let (l, _) = line_prefix(text, t.span.lo as i64)
+                            return Err("`" + new_name + "` is already used in " +
+                                file.path.as_str() + " (line " + (l + 1).to_string() + ")")
+                        }
+                    }
+                }
+                Err(_) => {}
+            }
+            // The edits from the end, so that earlier offsets hold.
+            var mine = Vec(Span).new()
+            for sp in spans {
+                if sp.file == f { mine.push(sp) }
+            }
+            sort_spans(&mine)
+            var renamed = text.to_string()
+            var k = mine.len()
+            while k > 0 {
+                k -= 1
+                let sp = mine[k]
+                renamed = renamed.as_str()[0..sp.lo as i64].to_string() + new_name +
+                    renamed.as_str()[sp.hi as i64..renamed.len()]
+            }
+            overlay.insert(load.file_key(file.path.as_str()), renamed)
+            var edits = Vec(Json).new()
+            for sp in mine {
+                edits.push(json.obj().with("range", self.range(sp, sources)).with(
+                    "newText",
+                    json.text(new_name)
+                ))
+            }
+            changes = changes.with(path_uri(file.path.as_str()).as_str(), Json.Arr(edits))
+        }
+        // A program that checked must still check.
+        let path = self.docs[i].path.clone()
+        var before = diag.Sources.new()
+        let was = analyze(
+            path.as_str(),
+            self.search.clone(),
+            self.tgt,
+            self.freestanding,
+            self.workers,
+            &before,
+            self.overlay()
+        )
+        if was.is_ok() {
+            var after = diag.Sources.new()
+            match analyze(
+                path.as_str(),
+                self.search.clone(),
+                self.tgt,
+                self.freestanding,
+                self.workers,
+                &after,
+                overlay
+            ) {
+                Ok(_) => {}
+                Err(d) => return Err("the renamed program would not check: " + d.msg.as_str())
+            }
+        }
+        Ok(json.obj().with("changes", changes))
+    }
+}
+
+impl Server {
+    // The occurrences in the document of what the name at a position
+    // stands for, its declarations among them, as `DocumentHighlight`s.
+    fn highlights(self, i: i64, line: i64, character: i64, inout cache: UsesCache) -> Json {
+        var sources = diag.Sources.new()
+        let offset = self.offset(self.docs[i].text.as_str(), line, character)
+        let Some(sites) = self.find_references(i, offset, &sources, &cache) else {
+            return Json.Null
+        }
+        var spans = sites.uses.clone()
+        for sp in sites.declarations { push_span(&spans, sp) }
+        let path = self.docs[i].path.clone()
+        var out = Vec(Json).new()
+        for sp in spans {
+            if !in_file(sp, path.as_str(), sources) { continue }
+            out.push(json.obj().with("range", self.range(sp, sources)).with("kind", json.int(1)))
+        }
+        Json.Arr(out)
+    }
+
+    // Types inferred for unannotated `let` and `var` bindings whose names
+    // end within the requested range. A name whose type differs between
+    // generic instances has no hint.
+    fn inlay_hints(self, i: i64, range: Json) -> Json {
+        let d = self.docs[i]
+        var sources = diag.Sources.new()
+        let a = match load.load_with(
+            d.path.as_str(),
+            load.default_search(self.search.clone()),
+            self.tgt.name(),
+            &sources,
+            self.freestanding,
+            self.overlay()
+        ) {
+            Ok(a) => a
+            Err(_) => return Json.Null
+        }
+        let file = a.modules[a.root as i64].ast.file
+        let text = sources.files[file as i64].text.as_str()
+        let toks = match lex.lex(file, text) {
+            Ok(t) => t
+            Err(_) => return Json.Null
+        }
+        let start = self.offset(
+            text,
+            range.at(["start", "line"]).int_or(0),
+            range.at(["start", "character"]).int_or(0)
+        )
+        let end = self.offset(
+            text,
+            range.at(["end", "line"]).int_or(1 << 40),
+            range.at(["end", "character"]).int_or(1 << 40)
+        )
+        var out = Vec(Json).new()
+        if start >= end { return Json.Arr(out) }
+        let (fns, types) = sema.lowered(a, self.tgt, self.workers)
+        // Identifier ends are in order and never split a scalar or line break.
+        var previous = 0
+        var line = 0
+        var character = 0
+        for k in 2..toks.len() {
+            let kw = toks[k - 2].tok
+            if (kw != lex.Tok.Let && kw != lex.Tok.Var) || toks[k - 1].tok != lex.Tok.Ident ||
+                toks[k].tok != lex.Tok.Assign { continue }
+            let name = toks[k - 1]
+            let at = name.span.hi as i64
+            if at < start || at >= end { continue }
+            let tys = lowered_local_types(fns, types, name.span, name.text.as_str())
+            if tys.len() != 1 { continue }
+            let (lines, prefix) = line_prefix(text[previous..], at - previous)
+            let units = self.units(prefix)
+            line += lines
+            character = if lines == 0 { character + units } else { units }
+            previous = at
+            let position = json.obj().with("line", json.int(line)).with(
+                "character",
+                json.int(character)
+            )
+            out.push(json.obj().with("position", position).with("label", json.text(
+                (": " + tys[0].as_str()).as_str()
+            )).with("kind", json.int(1)))
+        }
+        Json.Arr(out)
+    }
+}
+
+impl Server {
+    fn fix_range(self, text: str, range: Json) -> Option((i64, i64)) {
+        let (lo, start_ok) = self.position_offset(
+            text,
+            range.at(["start", "line"]).int_or(-1),
+            range.at(["start", "character"]).int_or(-1)
+        )
+        let (hi, end_ok) = self.position_offset(
+            text,
+            range.at(["end", "line"]).int_or(-1),
+            range.at(["end", "character"]).int_or(-1)
+        )
+        if start_ok && end_ok && lo <= hi { Some((lo, hi)) } else { None }
+    }
+
+    fn fix_edit(self, text: str, lo: i64, hi: i64, replacement: str) -> Json {
+        json.obj().with("range", self.byte_range(text, lo, hi)).with(
+            "newText",
+            json.text(replacement)
+        )
+    }
+
+    // The call ends at the diagnostic's last token. Only its own empty
+    // argument list can be changed, leaving trivia between the tokens.
+    fn length_edits(self, text: str, toks: Vec(lex.Token), lo: i64, hi: i64) -> Option(Vec(Json)) {
+        for k in 3..toks.len() - 1 {
+            let close = toks[k]
+            if close.span.hi as i64 > hi { break }
+            if close.tok != lex.Tok.RParen || close.span.hi as i64 != hi { continue }
+            let open = toks[k - 1]
+            let name = toks[k - 2]
+            let dot = toks[k - 3]
+            if open.tok != lex.Tok.LParen || open.nl_before || name.tok != lex.Tok.Ident ||
+                name.text != "len" || dot.tok != lex.Tok.Dot || dot.span.lo as i64 <= lo { break }
+            var edits = Vec(Json).new()
+            let next = toks[k + 1]
+            let grouped = close.nl_before && !next.nl_before && match next.tok {
+                Dot | Comma | Semi | RParen | RBracket | RBrace => false
+                _ => true
+            }
+            // Keep the closing token as a grouping delimiter when syntax
+            // continues on its line.
+            if grouped { edits.push(self.fix_edit(text, lo, lo, "(")) }
+            edits.push(self.fix_edit(text, open.span.lo as i64, open.span.hi as i64, ""))
+            if !grouped {
+                // `xs.len()as i32` needs a space to keep `as` a token.
+                let joins = name.span.hi == open.span.lo && open.span.hi == close.span.lo &&
+                    hi < text.len && word(text[hi])
+                let replacement = if joins { " " } else { "" }
+                edits.push(self.fix_edit(text, close.span.lo as i64, hi, replacement))
+            }
+            return Some(edits)
+        }
+        None
+    }
+
+    fn code_actions(self, i: i64, uri: str, selection: Json, diagnostics: Json) -> Json {
+        let text = self.docs[i].text.as_str()
+        var out = Vec(Json).new()
+        let ds = match diagnostics {
+            Arr(ds) => ds
+            _ => return Json.Arr(out)
+        }
+        let toks = match lex.lex(0, text) {
+            Ok(t) => t
+            Err(_) => return Json.Arr(out)
+        }
+        let m = match parse.parse_module(0, toks.clone()) {
+            Ok(m) => m
+            Err(_) => return Json.Arr(out)
+        }
+        let selection = self.fix_range(text, selection)
+        for d in ds {
+            match length_message(d) {
+                Some(message) => {
+                    let Some((start, end)) = selection else { continue }
+                    let Some((lo, hi)) = self.fix_range(text, d.at(["range"])) else { continue }
+                    if !self.docs[i].length_fixes.contains((lo, hi, message)) || start >= hi ||
+                        end < lo || (start != end && end == lo) { continue }
+                    let Some(edits) = self.length_edits(text, toks, lo, hi) else { continue }
+                    out.push(quick_fix(uri, "Read length with `.len`", d, edits))
+                    continue
+                }
+                None => {}
+            }
+            let msg = d.at(["message"]).str_or("")
+            let suffix = "` cannot be changed; declare it with `var`"
+            if !msg.as_str().starts_with("`") || !msg.as_str().ends_with(suffix) { continue }
+            let name = msg.as_str()[1..msg.len() - suffix.len]
+            let at = self.offset(
+                text,
+                d.at(["range", "start", "line"]).int_or(0),
+                d.at(["range", "start", "character"]).int_or(0)
+            )
+            var binding: Option(Span) = None
+            for b in locals(m, at as u32) {
+                if b.name == name { binding = Some(b.span) }
+            }
+            let Some(bs) = binding else { continue }
+            // The `let` right before the bound name: `let x` or `let x: T`.
+            var keyword = -1
+            for k in 1..toks.len() {
+                let t = toks[k]
+                if t.tok == lex.Tok.Ident && t.text == name && bs.lo <= t.span.lo &&
+                    t.span.hi <= bs.hi && toks[k - 1].tok == lex.Tok.Let && keyword < 0 {
+                    keyword = k - 1
+                }
+            }
+            if keyword < 0 { continue }
+            let sp = toks[keyword].span
+            let edit = self.fix_edit(text, sp.lo as i64, sp.hi as i64, "var")
+            let title = "Declare `" + name + "` with `var`"
+            out.push(quick_fix(uri, title.as_str(), d, vec_of(edit)))
+        }
+        Json.Arr(out)
+    }
+}
+
+fn length_message(d: Json) -> Option(String) {
+    let message = d.at(["message"]).str_or("")
+    let text = message.as_str()
+    let Some(first) = text.find("\n") else { return None }
+    if !text[..first].ends_with(" has no method `len`") { return None }
+    // A diagnostic moved to an instantiation site points back to the call
+    // in its related information.
+    match d.at(["relatedInformation"]) {
+        Arr(notes) => for note in notes {
+            if note.at(["message"]).str_or("") == "the error is here" { return None }
+        }
+        _ => {}
+    }
+    if !text[first + 1..].lines().contains("read the length with `.len`, without parentheses") {
+        return None
+    }
+    Some(message)
+}
+
+fn quick_fix(uri: str, title: str, diagnostic: Json, sink edits: Vec(Json)) -> Json {
+    json.obj().with("title", json.text(title)).with("kind", json.text("quickfix")).with(
+        "diagnostics", Json.Arr(vec_of(diagnostic.clone()))
+    ).with("isPreferred", Json.Bool(true)).with(
+        "edit", json.obj().with("changes", json.obj().with(uri, Json.Arr(edits)))
+    )
+}
+
+fn two_texts(a: str, b: str) -> Vec(Json) {
+    var v = Vec(Json).new()
+    v.push(json.text(a))
+    v.push(json.text(b))
+    v
+}
+
+fn signature_tokens(text: str, offset: i64) -> Option(Vec(lex.Token)) {
+    // The cursor can be before a lexical error or inside an incomplete
+    // token. An unfinished escape can first point inside its literal.
+    var end = text.len
+    for _ in 0..4 {
+        match lex.lex(0, text[0..end]) {
+            Ok(toks) => return Some(toks)
+            Err(d) => end = min(offset, d.span.lo as i64)
+        }
+    }
+    None
+}
+
+struct SignatureFrame {
+    open: i64
+    separators: i64
+    last_separator: i64
+}
+
+fn delimiter_close(tok: lex.Tok) -> lex.Tok {
+    match tok {
+        LParen => lex.Tok.RParen
+        LBracket => lex.Tok.RBracket
+        LBrace => lex.Tok.RBrace
+        _ => lex.Tok.Eof
+    }
+}
+
+// The matching closing token, when the argument list is balanced.
+fn signature_end(toks: [lex.Token], open: i64) -> Option(i64) {
+    var closes = Vec(lex.Tok).new()
+    for k in open..toks.len {
+        let tok = toks[k].tok
+        match tok {
+            LParen | LBracket | LBrace => closes.push(delimiter_close(tok))
+            RParen | RBracket | RBrace => {
+                let Some(close) = closes.pop() else { return None }
+                if tok != close { return None }
+                if closes.len() == 0 { return Some(k) }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+// In a multiline argument list the parser distinguishes a newline
+// separator from a continuation of an expression.
+fn signature_parameter(
+    text: str,
+    toks: [lex.Token],
+    end: i64,
+    offset: i64,
+    frame: SignatureFrame
+) -> i64 {
+    let list = toks[frame.open..end]
+    let last = list[list.len - 1].span
+    let from = list[0].span.lo as i64
+    if !text[from..max(last.hi as i64, offset)].contains("\n") { return frame.separators }
+    let close = Span { file: last.file, lo: last.hi, hi: last.hi }
+    let Ok(args) = parse.parse_call_args(list.to_vec(), close) else { return frame.separators }
+    var active = 0
+    var arg_end = -1
+    for k, arg in args {
+        if arg.span.lo as i64 > offset { break }
+        active = k
+        arg_end = arg.span.hi as i64
+    }
+    // A newline starts the next slot only after the entire expression ends.
+    if arg_end >= 0 && arg_end <= offset &&
+        (arg_end <= frame.last_separator || text[arg_end..offset].contains("\n")) {
+        active += 1
+    }
+    active
+}
+
+impl Server {
+    // The signature and active parameter of the innermost named call at
+    // the cursor. An unfinished call can be analyzed with an empty argument list.
+    fn signature_help(self, i: i64, line: i64, character: i64, inout cache: UsesCache) -> Json {
+        let d = self.docs[i]
+        let text = d.text.as_str()
+        let offset = min(self.offset(text, line, character), text.len)
+        let Some(toks) = signature_tokens(text, offset) else { return Json.Null }
+        var frames = Vec(SignatureFrame).new()
+        var prefix_end = 0
+        for k, t in toks {
+            if t.tok == lex.Tok.Eof || t.span.hi as i64 > offset { break }
+            prefix_end = k + 1
+            match t.tok {
+                LParen | LBracket | LBrace => frames.push(SignatureFrame {
+                    open: k, separators: 0, last_separator: -1
+                })
+                RParen | RBracket | RBrace => {
+                    let Some(frame) = frames.pop() else { continue }
+                    if delimiter_close(toks[frame.open].tok) != t.tok { return Json.Null }
+                }
+                Comma | Semi => if frames.len() > 0 {
+                    let top = frames.len() - 1
+                    frames[top].separators += 1
+                    frames[top].last_separator = t.span.lo as i64
+                }
+                _ => {}
+            }
+        }
+        var level = frames.len() - 1
+        while level >= 0 {
+            let k = frames[level].open
+            if k > 0 && toks[k].tok == lex.Tok.LParen && !toks[k].nl_before &&
+                toks[k - 1].tok == lex.Tok.Ident && (k < 2 || toks[k - 2].tok != lex.Tok.Fn) {
+                break
+            }
+            level -= 1
+        }
+        if level < 0 { return Json.Null }
+        let frame = frames[level]
+        let open = toks[frame.open].span.lo as i64
+        let name_start = toks[frame.open - 1].span.lo as i64
+        let method = frame.open >= 2 && toks[frame.open - 2].tok == lex.Tok.Dot
+        let close = signature_end(toks.as_slice(), frame.open)
+        let argument = signature_parameter(
+            text,
+            toks.as_slice(),
+            close.unwrap_or(prefix_end),
+            offset,
+            frame
+        )
+
+        var sources = diag.Sources.new()
+        let path = d.path.as_str()
+        var loaded = if close.is_some() { self.load_signature(path, None, &sources) } else { None }
+        if loaded.is_none() {
+            var line_end = offset
+            while line_end < text.len && text[line_end] != '\n' && text[line_end] != '\r' {
+                line_end += 1
+            }
+            let edited = text[0..open].to_string() + "()" + text[line_end..]
+            loaded = self.load_signature(path, Some(edited), &sources)
+        }
+        if loaded.is_none() {
+            // Keep the prefix available when an outer expression is also
+            // unfinished or when later text cannot be parsed.
+            var prefix = text[0..open].to_string() + "()"
+            while level > 0 {
+                level -= 1
+                prefix.push_str(lex.tok_text(delimiter_close(toks[frames[level].open].tok)))
+            }
+            loaded = self.load_signature(path, Some(prefix), &sources)
+        }
+        let Some(a) = loaded else { return Json.Null }
+        let uses = cache.get(a, sources, self.tgt, self.workers)
+        var signatures = Vec(Json).new()
+        var active = 0
+        for sp in definitions(a, sources, uses, name_start) {
+            var labels = Vec(Json).new()
+            let label = match generated_at(a, sp) {
+                Some((f, public, g)) => {
+                    for part in generated_params(a, sources, f, g) {
+                        labels.push(json.obj().with("label", json.text(part.as_str())))
+                    }
+                    generated_signature(a, sources, f, public, g)
+                }
+                None => {
+                    let Some((decl, item_span)) = fn_named_at(a, sp) else { continue }
+                    let file_text = sources.files[sp.file as i64].text.as_str()
+                    for k, p in decl.params {
+                        // A method's receiver comes before the dot.
+                        if method && k == 0 && p.name == "self" { continue }
+                        let inferred = p.mode == ast.Mode.Comptime && match p.ty {
+                            Some(t) => source_text(file_text, t.span) == "type"
+                            None => false
+                        }
+                        if inferred { continue }
+                        labels.push(
+                            json.obj().with("label", json.text(source_text(file_text, p.span)))
+                        )
+                    }
+                    decl_line(sources, item_span)
+                }
+            }
+            if signatures.len() == 0 { active = min(argument, max(labels.len() - 1, 0)) }
+            signatures.push(json.obj().with(
+                "label",
+                json.text(label.as_str())
+            ).with("parameters", Json.Arr(labels)))
+        }
+        if signatures.len() == 0 { return Json.Null }
+        json.obj().with("signatures", Json.Arr(signatures)).with("activeSignature", json.int(0)).with(
+            "activeParameter",
+            json.int(active)
+        )
+    }
+
+    fn load_signature(
+        self, path: str, sink edited: Option(String), inout sources: diag.Sources
+    ) -> Option(load.Ast) {
+        var overlay = self.overlay()
+        match edited {
+            Some(text) => { overlay.insert(load.file_key(path), text); }
+            None => {}
+        }
+        sources = diag.Sources.new()
+        load.load_with(
+            path, load.default_search(self.search.clone()), self.tgt.name(),
+            &sources, self.freestanding, overlay
+        ).ok()
+    }
+}
+
+enum GeneratedKind {
+    Inverse
+    Record
+    Undo
+    Adjoint
+}
+
+struct Generated {
+    name: String
+    span: Span
+    kind: GeneratedKind
+}
+
+fn generated_names(it: ast.Item) -> Vec(Generated) {
+    var out = Vec(Generated).new()
+    match sema.reversible_attr(it, true).ok() {
+        Some(Some((name, span))) => out.push(Generated {
+            name: name.clone(),
+            span,
+            kind: GeneratedKind.Inverse
+        })
+        _ => {}
+    }
+    match erasure.attribute(it, true).ok() {
+        Some(Some(a)) => {
+            out.push(Generated {
+                name: a.record.clone(),
+                span: a.record_span,
+                kind: GeneratedKind.Record
+            })
+            out.push(Generated {
+                name: a.undo.clone(),
+                span: a.undo_span,
+                kind: GeneratedKind.Undo
+            })
+        }
+        _ => {}
+    }
+    match adjoint.attribute(it, true).ok() {
+        Some(Some(a)) => out.push(Generated {
+            name: a.companion.clone(),
+            span: a.companion_span,
+            kind: GeneratedKind.Adjoint
+        })
+        _ => {}
+    }
+    out
+}
+
+fn generated_at(a: load.Ast, sp: Span) -> Option((ast.FnDecl, bool, Generated)) {
+    for m in a.modules {
+        if m.ast.file != sp.file { continue }
+        for it in m.ast.items {
+            let ast.ItemKind.Fn(f) = it.kind else { continue }
+            for g in generated_names(it).into_iter() {
+                if same_span(g.span, sp) { return Some((f.clone(), it.public, g)) }
+            }
+        }
+    }
+    None
+}
+
+fn resolve_adjoint_ty_name(a: load.Ast, sources: diag.Sources, file: u32, t: ast.Ty) -> String {
+    var cur_file = file
+    var cur_ty = t.clone()
+    var depth = 0
+    while depth < 16 {
+        depth += 1
+        let ast.TyKind.Path(path, None) = cur_ty.kind else { break }
+        if path.len() == 1 {
+            let name = path[0].as_str()
+            if name == "f32" || name == "f64" || name == "bool" || name == "i8" || name == "i16" ||
+                name == "i32" || name == "i64" || name == "i128" || name == "u8" || name == "u16" ||
+                name == "u32" || name == "u64" || name == "u128" {
+                return name.to_string()
+            }
+            var found = false
+            for m in a.modules {
+                if m.ast.file != cur_file { continue }
+                for it in m.ast.items {
+                    match it.kind {
+                        TypeAlias(ta_name, Some(ta_ty)) if ta_name == name => {
+                            cur_ty = ta_ty.clone()
+                            found = true
+                            break
+                        }
+                        _ => {}
+                    }
+                }
+                break
+            }
+            if !found { break }
+        } else if path.len() == 2 {
+            let alias = path[0].as_str()
+            let name = path[1].as_str()
+            var found = false
+            for m in a.modules {
+                if m.ast.file != cur_file { continue }
+                for im in m.imports {
+                    if im.alias != alias { continue }
+                    let target = a.modules[im.module as i64]
+                    for it in target.ast.items {
+                        match it.kind {
+                            TypeAlias(ta_name, Some(ta_ty)) if ta_name == name => {
+                                cur_file = target.ast.file
+                                cur_ty = ta_ty.clone()
+                                found = true
+                                break
+                            }
+                            _ => {}
+                        }
+                    }
+                    break
+                }
+                break
+            }
+            if !found { break }
+        } else {
+            break
+        }
+    }
+    let text = sources.files[cur_file as i64].text.as_str()
+    source_text(text, cur_ty.span).to_string()
+}
+
+fn generated_params(
+    a: load.Ast,
+    sources: diag.Sources,
+    f: ast.FnDecl,
+    g: Generated
+) -> Vec(String) {
+    let text = sources.files[f.name_span.file as i64].text.as_str()
+    var out = Vec(String).new()
+    match g.kind {
+        Inverse => for p in f.params { out.push(source_text(text, p.span).to_string()) }
+        Record | Undo => {
+            let (name, ty) = match g.kind {
+                Undo => ("y", f.ret.clone().unwrap())
+                _ => ("x", f.params[0].ty.clone().unwrap())
+            }
+            out.push(name + ": " + source_text(text, ty.span))
+            out.push("inout tape: erasure.Tape".to_string())
+        }
+        Adjoint => {
+            let file = f.name_span.file
+            var resolved = Vec(String).new()
+            for p in f.params {
+                let ty_s = match p.ty {
+                    Some(t) => resolve_adjoint_ty_name(a, sources, file, t)
+                    None => String.new()
+                }
+                resolved.push(ty_s.clone())
+                if p.mode == ast.Mode.Inout {
+                    out.push("inout " + p.name.as_str() + ": " + ty_s.as_str())
+                } else {
+                    out.push(p.name.as_str() + ": " + ty_s.as_str())
+                }
+            }
+            match f.ret {
+                Some(t) => {
+                    let rt = resolve_adjoint_ty_name(a, sources, file, t)
+                    if rt != "()" { out.push("seed: " + rt.as_str()) }
+                }
+                None => {}
+            }
+            for i, p in f.params {
+                if p.mode == ast.Mode.Inout {
+                    out.push("seed_" + p.name.as_str() + ": " + resolved[i].as_str())
+                }
+            }
+            for i, p in f.params {
+                let ty_s = resolved[i].as_str()
+                if p.mode == ast.Mode.Inout || ty_s == "f32" || ty_s == "f64" {
+                    out.push("inout bar_" + p.name.as_str() + ": " + ty_s)
+                }
+            }
+        }
+    }
+    out
+}
+
+fn generated_signature(
+    a: load.Ast,
+    sources: diag.Sources,
+    f: ast.FnDecl,
+    public: bool,
+    g: Generated
+) -> String {
+    let text = sources.files[f.name_span.file as i64].text.as_str()
+    var label = if public { String.from("pub fn ") } else { String.from("fn ") }
+    label.push_str(g.name.as_str())
+    label.push('(')
+    for i, p in generated_params(a, sources, f, g) {
+        if i > 0 { label.push_str(", ") }
+        label.push_str(p.as_str())
+    }
+    label.push(')')
+    match g.kind {
+        Undo => {
+            label.push_str(" -> Result(")
+            label.push_str(source_text(text, f.params[0].ty.clone().unwrap().span))
+            label.push_str(", erasure.UndoError)")
+        }
+        Adjoint => match f.ret {
+            Some(t) => {
+                let rt = resolve_adjoint_ty_name(a, sources, f.name_span.file, t)
+                if rt != "()" {
+                    label.push_str(" -> ")
+                    label.push_str(rt.as_str())
+                }
+            }
+            None => {}
+        }
+        _ => match f.ret {
+            Some(t) => {
+                label.push_str(" -> ")
+                label.push_str(source_text(text, t.span))
+            }
+            None => {}
+        }
+    }
+    label
+}
+
+// The function declared with its name at `sp`, and the span of its item.
+fn fn_named_at(a: load.Ast, sp: Span) -> Option((ast.FnDecl, Span)) {
+    for m in a.modules {
+        if m.ast.file != sp.file { continue }
+        for it in m.ast.items {
+            let found = fn_in(it, sp)
+            if found.is_some() { return found }
+        }
+    }
+    None
+}
+
+fn fn_in(it: ast.Item, sp: Span) -> Option((ast.FnDecl, Span)) {
+    match it.kind {
+        Fn(f) => if same_span(f.name_span, sp) { return Some((f.clone(), it.span)) }
+        Impl(im) => {
+            for x in im.items {
+                let found = fn_in(x, sp)
+                if found.is_some() { return found }
+            }
+        }
+        Trait(t) => {
+            for x in t.items {
+                let found = fn_in(x, sp)
+                if found.is_some() { return found }
+            }
+        }
+        _ => {}
+    }
+    None
+}
+
+fn vec_of(sink x: Json) -> Vec(Json) {
+    var v = Vec(Json).new()
+    v.push(x)
+    v
+}
+
+// A completion candidate: its name, protocol `CompletionItemKind` and the
+// line declaring it.
+struct Candidate {
+    name: String
+    kind: i64
+    detail: String
+}
+
+struct CompletionReceiver {
+    dot: i64
+    // Present only when the tokens before the dot form a simple path.
+    path: Vec(String)
+    start: i64
+}
+
+fn completion_receiver(text: str, dot: i64) -> Option(CompletionReceiver) {
+    let Ok(toks) = lex.lex(0, text[..dot + 1]) else { return None }
+    let last = toks.len() - 2
+    if last < 1 || toks[last].tok != lex.Tok.Dot || toks[last].span.lo as i64 != dot { return None }
+    var path = Vec(String).new()
+    var first = last - 1
+    while first >= 2 && toks[first - 1].tok == lex.Tok.Dot { first -= 2 }
+    for k in first..last {
+        if (k - first) % 2 != 0 { continue }
+        if toks[k].tok != lex.Tok.Ident {
+            path.clear()
+            break
+        }
+        path.push(toks[k].text.clone())
+    }
+    Some(CompletionReceiver { dot, path, start: toks[first].span.lo as i64 })
+}
+
+// Complete only unmatched opening delimiters in a lexically valid buffer.
+fn close_completion_source(text: str) -> Option(String) {
+    let toks = lex.lex(0, text).ok()?
+    var closes = Vec(lex.Tok).new()
+    for t in toks {
+        match t.tok {
+            LParen | LBracket | LBrace => closes.push(delimiter_close(t.tok))
+            RParen | RBracket | RBrace => {
+                let Some(close) = closes.pop() else { return None }
+                if t.tok != close { return None }
+            }
+            _ => {}
+        }
+    }
+    if closes.is_empty() { return None }
+    var closed = text.to_string()
+    // A trailing line comment must end before the synthetic tokens.
+    closed.push('\n')
+    while !closes.is_empty() {
+        closed.push_str(lex.tok_text(closes.pop().unwrap()))
+    }
+    Some(closed)
+}
+
+impl Server {
+    // The names that can complete the word before a position. A temporary
+    // field lets the ordinary parser and lowering identify its receiver.
+    fn completion(self, i: i64, line: i64, character: i64) -> Json {
+        let d = self.docs[i]
+        let text = d.text.as_str()
+        let offset = min(self.offset(text, line, character), text.len)
+        var start = offset
+        while start > 0 && word(text[start - 1]) { start -= 1 }
+        let prefix = text[start..offset]
+        let member = start > 0 && text[start - 1] == '.'
+        let receiver = if member {
+            let Some(r) = completion_receiver(text, start - 1) else {
+                return Json.Arr(Vec(Json).new())
+            }
+            Some(r)
+        } else { None }
+        var edited = text.to_string()
+        var end = offset
+        if member {
+            while end < text.len && word(text[end]) { end += 1 }
+            edited = text[..start].to_string() + sema.COMPLETION_FIELD + text[end..]
+        }
+        var sources = diag.Sources.new()
+        var out = Vec(Candidate).new()
+        match self.load_completion(d.path.as_str(), edited, &sources) {
+            Some(a) => match receiver {
+                Some(r) => self.member_candidates(a, sources, r, prefix, &out)
+                None => scope_candidates(a, sources, start, &out)
+            }
+            None => {}
+        }
+        if !member {
+            for k in [
+                "fn", "let", "var", "if", "else", "match", "for", "in", "while", "loop", "return",
+                "break", "continue", "struct", "enum", "impl", "trait", "import", "pub", "const",
+                "static", "type", "inout", "sink", "comptime", "unsafe", "move", "true", "false",
+                "self", "inline", "world"
+            ] {
+                out.push(Candidate { name: String.from(k), kind: 14, detail: String.new() })
+            }
+        }
+        var items = Vec(Json).new()
+        var seen = Vec((String, i64)).new()
+        var selector_range = Json.Null
+        for c in out {
+            if !c.name.as_str().starts_with(prefix) { continue }
+            var dup = false
+            for x in seen {
+                if x.0 == c.name && (!member || x.1 == c.kind) { dup = true }
+            }
+            if dup { continue }
+            seen.push((c.name.clone(), c.kind))
+            var item = json.obj().with("label", json.text(c.name.as_str())).with(
+                "kind",
+                json.int(c.kind)
+            )
+            if c.detail.len() > 0 { item = item.with("detail", json.text(c.detail.as_str())) }
+            // Some editors treat the dot as part of a numeric word.
+            if c.kind == 5 && is_digit(c.name.as_str()[0]) {
+                if selector_range.is_null() {
+                    selector_range = self.byte_range(text, start, end)
+                }
+                item = item.with("textEdit", json.obj().with("range", selector_range.clone()).with(
+                    "newText", json.text(c.name.as_str())
+                ))
+            }
+            items.push(item)
+        }
+        Json.Arr(items)
+    }
+
+    fn load_completion(
+        self, path: str, sink edited: String, inout sources: diag.Sources
+    ) -> Option(load.Ast) {
+        let key = load.file_key(path)
+        var overlay = self.overlay()
+        overlay.insert(key.clone(), edited)
+        match load.load_with(
+            path, load.default_search(self.search.clone()), self.tgt.name(),
+            &sources, self.freestanding, overlay
+        ) {
+            Ok(a) => Some(a)
+            Err(d) => {
+                // Retry only when loading stopped at the root's end of file.
+                if d.span.file as i64 >= sources.files.len() { return None }
+                let file = sources.files[d.span.file as i64]
+                if file.path != path || d.span.lo as i64 != file.text.len() { return None }
+                let closed = close_completion_source(file.text.as_str())?
+                overlay.insert(key.clone(), closed)
+                sources = diag.Sources.new()
+                load.load_with(
+                    path, load.default_search(self.search.clone()), self.tgt.name(),
+                    &sources, self.freestanding, overlay
+                ).ok()
+            }
+        }
+    }
+
+    fn member_candidates(
+        self,
+        a: load.Ast,
+        sources: diag.Sources,
+        receiver: CompletionReceiver,
+        prefix: str,
+        inout out: Vec(Candidate)
+    ) {
+        let root = a.modules[a.root as i64]
+        var binding: Option(Binding) = None
+        if receiver.path.len() > 0 {
+            for b in locals(root.ast, receiver.start as u32) {
+                if b.name == receiver.path[0] { binding = Some(b.clone()) }
+            }
+        }
+        if receiver.path.len() == 1 {
+            match &binding {
+                Some(b) => if b.world_owner {
+                    for name in ["add", "get", "get_mut", "len"] {
+                        out.push(Candidate {
+                            name: name.to_string(),
+                            kind: 2,
+                            detail: String.new()
+                        })
+                    }
+                    return
+                }
+                None => for imp in root.imports {
+                    // An explicit import stays usable even if semantic
+                    // collection stops at an unrelated definition error.
+                    if imp.alias == receiver.path[0] {
+                        module_candidates(a, a.modules[imp.module as i64], sources, true, &out)
+                        return
+                    }
+                }
+            }
+        }
+
+        let dot = receiver.dot
+        let site = Span.new(root.ast.file, dot, dot + 1 + sema.COMPLETION_FIELD.len)
+        var lowered = sema.lower_for_editor(a, self.tgt, self.workers, Some(site))
+        let receivers = lowered.editor_receiver_types.clone()
+        var known_types = Vec(u32).new()
+        for t in receivers {
+            let Some(base) = resolved_member_type(lowered.types, t) else { continue }
+            known_types.push(base)
+            resolved_member_candidates(&lowered, sources, t, base, a.root, prefix, &out)
+        }
+
+        // A simple binding can still have a lowered declaration when its
+        // use was unreachable. A compound expression has no such fallback.
+        let Some(b) = binding else {
+            if receivers.is_empty() && !receiver.path.is_empty() {
+                namespace_candidates(a, &lowered, sources, receiver.path, site, prefix, &out)
+            }
+            return
+        }
+        if receiver.path.len() != 1 { return }
+        let q = receiver.path[0].as_str()
+        let sp = narrow(sources, b.span, q)
+        for t in lowered_local_type_ids(lowered.out, sp, q).into_iter() {
+            match resolved_member_type(lowered.types, t) {
+                Some(base) => {
+                    // A stored reference can just be the storage for a borrow.
+                    if !known_types.contains(base) {
+                        known_types.push(base)
+                        resolved_member_candidates(
+                            &lowered,
+                            sources,
+                            base,
+                            base,
+                            a.root,
+                            prefix,
+                            &out
+                        )
+                    }
+                }
+                None => {
+                    let ty = bare_type(lowered.types.show(t).as_str())
+                    for k, m in a.modules {
+                        for it in m.ast.items {
+                            local_type_candidates(
+                                sources,
+                                it,
+                                ty.as_str(),
+                                k == a.root as i64,
+                                &out
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn namespace_candidates(
+    a: load.Ast,
+    inout lowered: sema.Sema,
+    sources: diag.Sources,
+    path: Vec(String),
+    site: Span,
+    prefix: str,
+    inout out: Vec(Candidate)
+) {
+    // A definition error can stop collection before imports and the prelude
+    // have entries in the semantic scopes.
+    if lowered.mods.len() < a.modules.len() { return }
+    let module = a.root
+    match lowered.lookup_path(module, path) {
+        Some((Module(m), _)) => module_candidates(a, a.modules[m as i64], sources, true, &out)
+        Some((Adt(d), _)) if !lowered.adts[d as i64].params().is_empty() => {
+            type_namespace_candidates(&lowered, sources, Some(d), None, module, prefix, &out)
+        }
+        Some((Adt(_), _)) | Some((Alias(_), _)) => {
+            let Ok(t) = lowered.resolve_path_ty_pub(path, sema.Env.new(module), site) else {
+                return
+            }
+            type_namespace_candidates(&lowered, sources, None, Some(t), module, prefix, &out)
+        }
+        None if path.len() == 1 => {
+            let Some(t) = sema.Sema.builtin_ty(path[0].as_str()) else { return }
+            type_namespace_candidates(&lowered, sources, None, Some(t), module, prefix, &out)
+        }
+        _ => {}
+    }
+}
+
+fn type_namespace_candidates(
+    inout lowered: sema.Sema,
+    sources: diag.Sources,
+    generic: Option(u32),
+    concrete: Option(u32),
+    module: u32,
+    prefix: str,
+    inout out: Vec(Candidate)
+) {
+    let decl = match concrete {
+        Some(t) => match lowered.types.adt_index(t) {
+            Some(i) => Some(lowered.types.adts[i as i64].decl)
+            None => None
+        }
+        None => generic
+    }
+    match decl {
+        Some(d) => match lowered.adts[d as i64].kind {
+            Enum(e) => for v in sema.at(e).variants {
+                if v.name.as_str().starts_with(prefix) {
+                    out.push(Candidate {
+                        name: v.name.clone(),
+                        kind: 20,
+                        detail: decl_line(sources, v.span)
+                    })
+                }
+            }
+            _ => {}
+        }
+        None => {}
+    }
+    for (name, signature) in lowered.completion_associated(
+        generic,
+        concrete,
+        module,
+        prefix
+    ).into_iter() {
+        let text = sources.files[signature.file as i64].text.as_str()
+        out.push(Candidate { name, kind: 3, detail: one_line(source_text(text, signature)) })
+    }
+}
+
+fn resolved_member_type(types: types.Types, t: u32) -> Option(u32) {
+    let receiver = match types.kind(t) {
+        Ref(inner) | RefMut(inner) => inner
+        _ => t
+    }
+    match types.kind(receiver) {
+        Adt(_) | Array(_, _) | Slice(_) | Str | Int(_) | Float(_) | Bool | Tuple(_) => Some(
+            receiver
+        )
+        _ => None
+    }
+}
+
+fn resolved_member_candidates(
+    inout lowered: sema.Sema,
+    sources: diag.Sources,
+    t: u32,
+    base: u32,
+    module: u32,
+    prefix: str,
+    inout out: Vec(Candidate)
+) {
+    match lowered.types.kind(base) {
+        Adt(adt) => {
+            let decl = lowered.adts[lowered.types.adts[adt as i64].decl as i64]
+            match decl.kind {
+                Struct(s) => for f in sema.at(s).fields {
+                    let name = f.name.as_str()
+                    if !name.starts_with(prefix) { continue }
+                    if lowered.check_field_visibility(
+                        module,
+                        adt,
+                        name,
+                        f.public,
+                        f.span
+                    ).is_ok() {
+                        out.push(Candidate {
+                            name: f.name.clone(), kind: 5, detail: decl_line(sources, f.span)
+                        })
+                    }
+                }
+                _ => {}
+            }
+        }
+        Array(_, _) | Slice(_) | Str => out.push(Candidate {
+            name: String.from("len"), kind: 5, detail: String.from("len: i64")
+        })
+        Tuple(elements) => for index, element in elements {
+            var name = String.new()
+            index.show(&name)
+            if !name.as_str().starts_with(prefix) { continue }
+            let detail = name.as_str() + ": " + lowered.types.show(element).as_str()
+            out.push(Candidate { name, kind: 5, detail })
+        }
+        _ => {}
+    }
+    for (name, signature) in lowered.completion_methods(t, module, prefix).into_iter() {
+        let text = sources.files[signature.file as i64].text.as_str()
+        out.push(Candidate { name, kind: 2, detail: one_line(source_text(text, signature)) })
+    }
+}
+
+// The type name of a type as shown, without borrows, module or arguments:
+// `Vec` of `Vec(String)`, `Point` of `ref main.Point`.
+fn bare_type(t: str) -> String {
+    var s = t
+    for p in ["ref ", "inout ", "*"] {
+        if s.starts_with(p) { s = s[p.len..] }
+    }
+    var end = s.len
+    for i in 0..s.len {
+        if s[i] == '(' && end == s.len { end = i }
+    }
+    var start = 0
+    for i in 0..end {
+        if s[i] == '.' { start = i + 1 }
+    }
+    s[start..end].to_string()
+}
+
+// The distinct types of the locals named `name` declared at `sp` in
+// the lowered functions.
+fn lowered_local_type_ids(fns: Vec(mir.Function), sp: Span, name: str) -> Vec(u32) {
+    var out = Vec(u32).new()
+    for f in fns {
+        match f.body {
+            Some(b) => {
+                for l in b.locals {
+                    let Some(n) = l.name else { continue }
+                    if n != name || l.span.file != sp.file { continue }
+                    if l.span.lo > sp.lo || sp.lo >= l.span.hi { continue }
+                    if !out.contains(l.ty) { out.push(l.ty) }
+                }
+            }
+            None => {}
+        }
+    }
+    out
+}
+
+fn lowered_local_types(
+    fns: Vec(mir.Function),
+    types: types.Types,
+    sp: Span,
+    name: str
+) -> Vec(String) {
+    var out = Vec(String).new()
+    for t in lowered_local_type_ids(fns, sp, name) {
+        let shown = types.show(t)
+        if !out.contains(shown) { out.push(shown) }
+    }
+    out
+}
+
+// Fallback fields and methods for locals outside the supported receiver types.
+fn local_type_candidates(
+    sources: diag.Sources,
+    it: ast.Item,
+    ty: str,
+    own: bool,
+    inout out: Vec(Candidate)
+) {
+    match it.kind {
+        Struct(s) => if s.name == ty {
+            for f in s.fields {
+                if !own && !f.public { continue }
+                out.push(Candidate {
+                    name: f.name.clone(),
+                    kind: 5,
+                    detail: decl_line(sources, f.span)
+                })
+            }
+        }
+        Impl(im) => match im.self_ty.kind {
+            Path(p, _) => if p.len() > 0 && p[p.len() - 1] == ty {
+                for x in im.items {
+                    match x.kind {
+                        Fn(f) => {
+                            let method = f.params.len() > 0 && f.params[0].name == "self"
+                            // A trait's methods are as public as the trait.
+                            let public = x.public || im.trait_.is_some()
+                            if method && (own || public) {
+                                out.push(Candidate {
+                                    name: f.name.clone(),
+                                    kind: 2,
+                                    detail: decl_line(sources, x.span)
+                                })
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+        _ => {}
+    }
+}
+
+// The items of a module (its public ones with `public`).
+fn module_candidates(
+    a: load.Ast,
+    m: load.ModuleAst,
+    sources: diag.Sources,
+    public: bool,
+    inout out: Vec(Candidate)
+) {
+    for it in m.ast.items {
+        if public && !it.public { continue }
+        let Some(n) = item_name(it) else { continue }
+        let kind = match it.kind {
+            Fn(_) => 3
+            Struct(_) => 22
+            Enum(_) => 13
+            Trait(_) => 8
+            Const(_) | Static(_) => 21
+            _ => 25
+        }
+        out.push(Candidate {
+            name: String.from(n),
+            kind: kind,
+            detail: decl_line(sources, it.span)
+        })
+        let ast.ItemKind.Fn(f) = it.kind else { continue }
+        for g in generated_names(it) {
+            out.push(Candidate {
+                name: g.name.clone(),
+                kind: 3,
+                detail: generated_signature(a, sources, f, it.public, g)
+            })
+        }
+    }
+}
+
+// The names in scope at byte `at` of the root: its locals, its items, the
+// modules it imports, and the public items of the prelude and of the
+// modules the prelude makes visible.
+fn scope_candidates(a: load.Ast, sources: diag.Sources, at: i64, inout out: Vec(Candidate)) {
+    let root = a.modules[a.root as i64]
+    var ls = locals(root.ast, at as u32)
+    var k = ls.len()
+    // The innermost first.
+    while k > 0 {
+        k -= 1
+        out.push(Candidate { name: ls[k].name.clone(), kind: 6, detail: String.new() })
+    }
+    module_candidates(a, root, sources, false, &out)
+    for imp in root.imports {
+        out.push(Candidate { name: imp.alias.clone(), kind: 9, detail: String.new() })
+    }
+    match a.prelude {
+        Some(p) => {
+            let pm = a.modules[p as i64]
+            module_candidates(a, pm, sources, true, &out)
+            for imp in pm.imports {
+                if imp.public {
+                    module_candidates(a, a.modules[imp.module as i64], sources, true, &out)
+                }
+            }
+        }
+        None => {}
+    }
+}
+
+fn is_line_break(b: u8) -> bool { b == '\n' || b == '\r' }
+
+fn after_line_break(text: str, i: i64) -> i64 {
+    let next = i + 1
+    if text[i] == '\r' && next < text.len && text[next] == '\n' { next + 1 } else { next }
+}
+
+// The protocol line and its content through the offset. A byte offset inside
+// CRLF maps to the end of the preceding line.
+fn line_prefix(text: str, offset: i64) -> (i64, str) {
+    var line = 0
+    var start = 0
+    var i = 0
+    let end = min(offset, text.len)
+    while i < end {
+        if is_line_break(text[i]) {
+            let next = after_line_break(text, i)
+            if next > end { break }
+            line += 1
+            start = next
+            i = next
+        } else { i += 1 }
+    }
+    (line, text[start..i])
+}
+
+fn sort_spans(inout spans: Vec(Span)) {
+    for i in 1..spans.len() {
+        var j = i
+        while j > 0 && spans[j - 1].lo > spans[j].lo {
+            let x = spans[j - 1]
+            spans[j - 1] = spans[j]
+            spans[j] = x
+            j -= 1
+        }
+    }
+}
+
+// What go to definition finds at `offset`.
+fn definitions(
+    a: load.Ast,
+    sources: diag.Sources,
+    uses: Vec((Span, Span)),
+    offset: i64
+) -> Vec(Span) {
+    let found = typed_members(a, sources, uses, offset)
+    if found.len() > 0 { return found }
+    resolve(a, sources, offset)
+}
+
+fn names_in(sources: diag.Sources, spans: Vec(Span), name: str) -> Vec(Span) {
+    var out = Vec(Span).new()
+    for sp in spans {
+        push_span(&out, narrow(sources, sp, name))
+    }
+    out
+}
+
+// Whether `q` in `q.name` names a module the root imports or a type
+// (capitalized), rather than a value.
+fn path_head(a: load.Ast, q: str) -> bool {
+    for imp in a.modules[a.root as i64].imports {
+        if imp.alias == q { return true }
+    }
+    q.len > 0 && q[0] >= 'A' && q[0] <= 'Z'
+}
+
+fn same_span(a: Span, b: Span) -> bool { a.file == b.file && a.lo == b.lo && a.hi == b.hi }
+
+fn has_span(spans: Vec(Span), s: Span) -> bool {
+    for x in spans {
+        if same_span(x, s) { return true }
+    }
+    false
+}
+
+fn push_span(inout spans: Vec(Span), s: Span) {
+    if !has_span(spans, s) { spans.push(s) }
+}
+
+// The identifier at `offset` in the root module, and its span.
+fn word_at(sources: diag.Sources, a: load.Ast, offset: i64) -> Option((String, Span)) {
+    let file = a.modules[a.root as i64].ast.file
+    let text = sources.files[file as i64].text.as_str()
+    let toks = match lex.lex(file, text) {
+        Ok(t) => t
+        Err(_) => return None
+    }
+    for t in toks {
+        if t.tok == lex.Tok.Ident && t.span.lo as i64 <= offset && offset <= t.span.hi as i64 {
+            return Some((t.text.clone(), t.span))
+        }
+    }
+    None
+}
+
+// Declarations recorded during lowering, including fields, methods and
+// named compile-time function arguments such as `inverse(step)`.
+// The caller falls back to scope resolution for other names.
+fn typed_members(
+    a: load.Ast,
+    sources: diag.Sources,
+    uses: Vec((Span, Span)),
+    offset: i64
+) -> Vec(Span) {
+    var out = Vec(Span).new()
+    let root = a.modules[a.root as i64]
+    let file = root.ast.file
+    let text = sources.files[file as i64].text.as_str()
+    let toks = match lex.lex(file, text) {
+        Ok(t) => t
+        Err(_) => return out
+    }
+    var at = -1
+    for i, t in toks {
+        if t.tok == lex.Tok.Ident && t.span.lo as i64 <= offset && offset <= t.span.hi as i64 {
+            at = i
+        }
+    }
+    if at < 0 { return out }
+    let name = toks[at].span
+    for u in uses {
+        if u.0.file != name.file || u.0.lo != name.lo || u.0.hi != name.hi { continue }
+        var seen = false
+        for x in out {
+            if x.file == u.1.file && x.lo == u.1.lo && x.hi == u.1.hi { seen = true }
+        }
+        if !seen { out.push(u.1) }
+    }
+    out
+}
+
+// The types of the locals named `name` declared at `sp`, in every
+// function (each instance of a generic one), without repeats.
+fn local_types(p: mir.Program, sp: Span, name: str) -> Vec(String) {
+    var out = Vec(String).new()
+    for f in p.fns {
+        match f.body {
+            Some(b) => {
+                for l in b.locals {
+                    let Some(n) = l.name else { continue }
+                    if n != name || l.span.file != sp.file { continue }
+                    if l.span.lo > sp.lo || sp.lo >= l.span.hi { continue }
+                    let t = p.types.show(l.ty)
+                    var seen = false
+                    for x in out {
+                        if x == t { seen = true }
+                    }
+                    if !seen { out.push(t) }
+                }
+            }
+            None => {}
+        }
+    }
+    out
+}
+
+// The code of the declaration at `sp`, on one line: up to a `{` or the
+// end of its line outside parentheses.
+fn decl_line(sources: diag.Sources, sp: Span) -> String {
+    let md = declaration(sources, sp)
+    let code = "```jihoo\n"
+    if !md.as_str().starts_with(code) { return String.new() }
+    let rest = md.as_str()[code.len..]
+    var end = 0
+    while end + 3 <= rest.len && rest[end..end + 3] != "\n``" { end += 1 }
+    one_line(rest[0..end])
+}
+
+fn one_line(text: str) -> String {
+    var s = String.new()
+    var space = false
+    for c in text {
+        if is_line_break(c) || c == ' ' {
+            space = true
+        } else {
+            if space && s.len() > 0 { s.push(' ') }
+            space = false
+            s.push(c)
+        }
+    }
+    s
+}
+
+// The declaration at `sp`: its lines up to a `{` or the end of the line,
+// as code, after the `//` comment lines just above it.
+fn declaration(sources: diag.Sources, sp: Span) -> String {
+    if sp.file as i64 >= sources.files.len() { return String.new() }
+    let text = sources.files[sp.file as i64].text.as_str()
+    var start = min(sp.lo as i64, text.len)
+    while start > 0 && !is_line_break(text[start - 1]) { start -= 1 }
+    var end = start
+    var depth = 0
+    while end < text.len {
+        let c = text[end]
+        if c == '(' || c == '[' { depth += 1 }
+        if c == ')' || c == ']' { depth -= 1 }
+        if c == '{' && depth <= 0 { break }
+        if is_line_break(c) && depth <= 0 { break }
+        end += 1
+    }
+    let code = text[start..end].trim()
+    if code.len == 0 { return String.new() }
+    // Comment lines directly above.
+    var doc = Vec(str).new()
+    var l = start
+    while l > 0 {
+        let last = l - 1
+        let e = if last > 0 && text[last] == '\n' && text[last - 1] == '\r' {
+            last - 1
+        } else {
+            last
+        }
+        var b = e
+        while b > 0 && !is_line_break(text[b - 1]) { b -= 1 }
+        let ln = text[b..e].trim()
+        if !ln.starts_with("//") { break }
+        doc.push(ln[2..].trim())
+        l = b
+    }
+    var s = String.from("```jihoo\n")
+    s.push_str(code)
+    s.push_str("\n```")
+    if doc.len() > 0 {
+        s.push_str("\n\n")
+        var k = doc.len()
+        while k > 0 {
+            k -= 1
+            s.push_str(doc[k])
+            if k > 0 { s.push(' ') }
+        }
+    }
+    s
+}
+
+// Loads, checks and elaborates `path` as the root of a library.
+pub fn analyze(
+    path: str,
+    sink search: Vec(String),
+    tgt: target.Target,
+    freestanding: bool,
+    workers: i64,
+    inout sources: diag.Sources,
+    overlay: Map(String, String)
+) -> Result((), Diag) {
+    let a = load.load_with(
+        path,
+        load.default_search(search),
+        tgt.name(),
+        &sources,
+        freestanding,
+        overlay
+    )?
+    var reports = Vec(interp.Report).new()
+    var prog = sema.compile(a, tgt, true, true, target.Codegen.default(), false, workers, &reports)?
+    var timer = timing.Timer.start()
+    check.program(&prog, workers, &timer)
+}
+
+// Where an error is shown for a check of the document at `path`: at its
+// own span when that is in the document, else at the first note that is
+// (the use of a generic instance, say), else at its own span elsewhere.
+fn where_shown(d: Diag, path: str, sources: diag.Sources) -> Span {
+    if in_file(d.span, path, sources) { return d.span }
+    for n in d.notes {
+        match n.span {
+            Some(sp) => if in_file(sp, path, sources) { return sp }
+            None => {}
+        }
+    }
+    d.span
+}
+
+fn in_file(span: Span, path: str, sources: diag.Sources) -> bool {
+    (span.file as i64) < sources.files.len() && sources.files[span.file as i64].path == path
+}
+
+// ---- file URIs ----
+
+fn uri_path(uri: str) -> String {
+    var rest = uri
+    if uri.starts_with("file://") { rest = uri[7..] }
+    var out = String.new()
+    var i = 0
+    while i < rest.len {
+        let b = rest[i]
+        if b == '%' && i + 2 < rest.len && hex_value(rest[i + 1]) >= 0 &&
+            hex_value(rest[i + 2]) >= 0 {
+            out.push((hex_value(rest[i + 1]) * 16 + hex_value(rest[i + 2])) as u8)
+            i += 3
+        } else {
+            out.push(b)
+            i += 1
+        }
+    }
+    out
+}
+
+fn hex_value(b: u8) -> i64 {
+    if is_digit(b) { return (b - '0') as i64 }
+    if b >= 'a' && b <= 'f' { return (b - 'a') as i64 + 10 }
+    if b >= 'A' && b <= 'F' { return (b - 'A') as i64 + 10 }
+    -1
+}
+
+fn path_uri(path: str) -> String {
+    file_uri(load.file_key(path).as_str())
+}
+
+fn file_uri(path: str) -> String {
+    let digits = "0123456789ABCDEF"
+    var out = String.from("file://")
+    for b in path {
+        if is_alpha(b) || is_digit(b) || b == '/' || b == '-' || b == '.' || b == '_' || b == '~' {
+            out.push(b)
+        } else {
+            out.push('%')
+            out.push(digits[(b >> 4) as i64])
+            out.push(digits[(b & 15) as i64])
+        }
+    }
+    out
+}
+
+// ---- definitions ----
+
+struct Binding {
+    name: String
+    span: Span
+    world_owner: bool
+}
+
+impl Clone for Binding {
+    fn clone(self) -> Binding {
+        Binding { name: self.name.clone(), span: self.span, world_owner: self.world_owner }
+    }
+}
+
+// The definitions of the identifier at `offset` in the root module: a
+// local binding in scope there, or items, variants, fields and methods of
+// the loaded modules, chosen by what qualifies the name.
+fn resolve(a: load.Ast, sources: diag.Sources, offset: i64) -> Vec(Span) {
+    resolve_in(a, a.root, sources, offset)
+}
+
+fn inverse_uses(
+    a: load.Ast,
+    module: u32,
+    sources: diag.Sources,
+    name: str,
+    def: Span,
+    inout out: Vec(Span)
+) {
+    let file = a.modules[module as i64].ast.file
+    let text = sources.files[file as i64].text.as_str()
+    let Ok(tokens) = lex.lex(file, text) else { return }
+    for t in tokens {
+        if t.tok == lex.Tok.Ident && t.text == name &&
+            has_span(resolve_in(a, module, sources, t.span.lo as i64), def) {
+            push_span(&out, t.span)
+        }
+    }
+}
+
+fn resolve_in(a: load.Ast, module: u32, sources: diag.Sources, offset: i64) -> Vec(Span) {
+    var out = Vec(Span).new()
+    let root = a.modules[module as i64]
+    let file = root.ast.file
+    let text = sources.files[file as i64].text.as_str()
+    let toks = match lex.lex(file, text) {
+        Ok(t) => t
+        Err(_) => return out
+    }
+    var at = -1
+    for i, t in toks {
+        if t.tok == lex.Tok.Ident && t.span.lo as i64 <= offset && offset <= t.span.hi as i64 {
+            at = i
+        }
+    }
+    if at < 0 { return out }
+    let name = toks[at].text.as_str()
+    let off = toks[at].span.lo
+    // `q.name`
+    if at >= 2 && toks[at - 1].tok == lex.Tok.Dot && toks[at - 2].tok == lex.Tok.Ident {
+        let q = toks[at - 2].text.as_str()
+        var shadowed = false
+        var world_owner = false
+        for b in locals(root.ast, toks[at - 2].span.lo) {
+            if b.name == q {
+                shadowed = true
+                world_owner = b.world_owner
+            }
+        }
+        if world_owner { return out }
+        if !shadowed {
+            // A module: its item.
+            for imp in root.imports {
+                if imp.alias == q {
+                    items_named(a.modules[imp.module as i64], sources, name, true, &out)
+                    return out
+                }
+            }
+            // A type: its variants and methods.
+            for m in a.modules {
+                for it in m.ast.items {
+                    type_member(m, sources, it, q, name, &out)
+                }
+            }
+            if out.len() > 0 { return out }
+        }
+        // A value: fields and methods of that name anywhere.
+        for m in a.modules { members_named(m, sources, name, &out) }
+        return out
+    }
+    // A local in scope, the innermost.
+    var local: Option(Span) = None
+    for b in locals(root.ast, off) {
+        if b.name == name { local = Some(narrow(sources, b.span, name)) }
+    }
+    match local {
+        Some(sp) => {
+            out.push(sp)
+            return out
+        }
+        None => {}
+    }
+    // The module's own items and imports, then the prelude and what it
+    // makes visible.
+    items_named(root, sources, name, false, &out)
+    for imp in root.imports {
+        if imp.alias == name { out.push(Span.new(a.modules[imp.module as i64].ast.file, 0, 0)) }
+    }
+    if out.len() > 0 { return out }
+    match a.prelude {
+        Some(p) => {
+            let prelude = a.modules[p as i64]
+            items_named(prelude, sources, name, true, &out)
+            for imp in prelude.imports {
+                if imp.public {
+                    items_named(a.modules[imp.module as i64], sources, name, true, &out)
+                }
+            }
+        }
+        None => {}
+    }
+    if out.len() > 0 { return out }
+    // A variant written alone, a field name in a literal or pattern.
+    for m in a.modules { variants_named(m, sources, name, &out) }
+    if out.len() > 0 { return out }
+    for m in a.modules { members_named(m, sources, name, &out) }
+    out
+}
+
+// The span of `name` itself within a declaration's span, found as a whole
+// word, or the declaration's start.
+fn narrow(sources: diag.Sources, span: Span, name: str) -> Span {
+    if span.file as i64 >= sources.files.len() { return span }
+    let text = sources.files[span.file as i64].text.as_str()
+    let lo = min(span.lo as i64, text.len)
+    let hi = min(max(span.hi as i64, lo), text.len)
+    var i = lo
+    while i + name.len <= hi {
+        if text[i..i + name.len] == name && (i == 0 || !word(text[i - 1])) &&
+            (i + name.len == text.len || !word(text[i + name.len])) {
+            return Span.new(span.file, i, i + name.len)
+        }
+        i += 1
+    }
+    Span.new(span.file, lo, lo)
+}
+
+fn source_text(text: str, span: Span) -> str {
+    let lo = min(span.lo as i64, text.len)
+    text[lo..max(lo, min(span.hi as i64, text.len))]
+}
+
+fn word(b: u8) -> bool {
+    is_alpha(b) || is_digit(b) || b == '_'
+}
+
+fn item_name(it: ast.Item) -> Option(str) {
+    match it.kind {
+        Fn(f) => Some(f.name.as_str())
+        Struct(s) => Some(s.name.as_str())
+        Enum(e) => Some(e.name.as_str())
+        Trait(t) => Some(t.name.as_str())
+        Const(c) => Some(c.name.as_str())
+        Static(c) => Some(c.name.as_str())
+        TypeAlias(n, _) => Some(n.as_str())
+        TypeFamily(f) => Some(f.name.as_str())
+        _ => None
+    }
+}
+
+fn items_named(
+    m: load.ModuleAst,
+    sources: diag.Sources,
+    name: str,
+    public: bool,
+    inout out: Vec(Span)
+) {
+    for it in m.ast.items {
+        match item_name(it) {
+            Some(n) => if n == name {
+                match it.kind {
+                    Fn(f) => out.push(f.name_span)
+                    _ => out.push(narrow(sources, it.span, name))
+                }
+            }
+            None => {}
+        }
+        if !public || it.public {
+            for g in generated_names(it) {
+                if g.name == name { out.push(g.span) }
+            }
+        }
+    }
+}
+
+fn variants_named(m: load.ModuleAst, sources: diag.Sources, name: str, inout out: Vec(Span)) {
+    for it in m.ast.items {
+        match it.kind {
+            Enum(e) => {
+                for v in e.variants {
+                    if v.name == name { out.push(narrow(sources, v.span, name)) }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+// Struct fields and the methods of impls and traits.
+fn members_named(m: load.ModuleAst, sources: diag.Sources, name: str, inout out: Vec(Span)) {
+    for it in m.ast.items {
+        match it.kind {
+            Struct(s) => {
+                for f in s.fields {
+                    if f.name == name { out.push(narrow(sources, f.span, name)) }
+                }
+            }
+            Impl(i) => items_named_in(i.items, sources, name, &out)
+            Trait(t) => items_named_in(t.items, sources, name, &out)
+            _ => {}
+        }
+    }
+}
+
+fn items_named_in(items: Vec(ast.Item), sources: diag.Sources, name: str, inout out: Vec(Span)) {
+    for it in items {
+        match it.kind {
+            Fn(f) => if f.name == name { out.push(f.name_span) }
+            TypeAlias(n, _) => if n == name { out.push(narrow(sources, it.span, name)) }
+            _ => {}
+        }
+    }
+}
+
+// `ty.name`: a variant of the enum `ty`, or a method of an impl for it.
+fn type_member(
+    m: load.ModuleAst,
+    sources: diag.Sources,
+    it: ast.Item,
+    ty: str,
+    name: str,
+    inout out: Vec(Span)
+) {
+    match it.kind {
+        Enum(e) => if e.name == ty {
+            for v in e.variants {
+                if v.name == name { out.push(narrow(sources, v.span, name)) }
+            }
+        }
+        Impl(i) => match i.self_ty.kind {
+            Path(p, _) => if p.len() > 0 && p[p.len() - 1] == ty {
+                items_named_in(i.items, sources, name, &out)
+            }
+            _ => {}
+        }
+        Struct(s) => if s.name == ty {
+            for f in s.fields {
+                if f.name == name { out.push(narrow(sources, f.span, name)) }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn contains(span: Span, off: u32) -> bool {
+    span.lo <= off && off <= span.hi
+}
+
+// The bindings in scope at `off`, outermost first.
+fn locals(m: ast.Module, off: u32) -> Vec(Binding) {
+    var out = Vec(Binding).new()
+    for it in m.items {
+        if contains(it.span, off) { item_locals(it, off, &out) }
+    }
+    out
+}
+
+fn item_locals(it: ast.Item, off: u32, inout out: Vec(Binding)) {
+    match it.kind {
+        Fn(f) => {
+            for p in f.params {
+                let world_owner = match p.ty {
+                    Some(t) => match t.kind {
+                        Path(path, Some(_)) => path.len() == 1 && path[0] == "WorldArena"
+                        _ => false
+                    }
+                    None => false
+                }
+                out.push(Binding { name: p.name.clone(), span: p.span, world_owner: world_owner })
+            }
+            match f.body {
+                Some(b) => block_locals(b, off, &out)
+                None => {}
+            }
+        }
+        Impl(i) => {
+            for sub in i.items {
+                if contains(sub.span, off) { item_locals(sub, off, &out) }
+            }
+        }
+        Trait(t) => {
+            for sub in t.items {
+                if contains(sub.span, off) { item_locals(sub, off, &out) }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn block_locals(b: ast.Block, off: u32, inout out: Vec(Binding)) {
+    if !contains(b.span, off) { return }
+    for st in b.stmts {
+        if st.span.lo > off { break }
+        match st.kind {
+            Let(l) => {
+                // The `else` block does not see the pattern's names.
+                let in_else = match l.els {
+                    Some(b) => {
+                        block_locals(b, off, &out)
+                        contains(b.span, off)
+                    }
+                    None => false
+                }
+                if contains(l.value.span, off) {
+                    expr_locals(l.value, off, &out)
+                } else if !in_else {
+                    pat_bindings(l.pat, &out)
+                }
+            }
+            Assign(x, y) => {
+                expr_locals(x, off, &out)
+                expr_locals(y, off, &out)
+            }
+            OpAssign(_, x, y) => {
+                expr_locals(x, off, &out)
+                expr_locals(y, off, &out)
+            }
+            Expr(e) => expr_locals(e, off, &out)
+        }
+    }
+    match b.tail {
+        Some(e) => expr_locals(e, off, &out)
+        None => {}
+    }
+}
+
+fn opt_locals(e: Option(Box(ast.Expr)), off: u32, inout out: Vec(Binding)) {
+    match e {
+        Some(x) => expr_locals(x, off, &out)
+        None => {}
+    }
+}
+
+fn expr_locals(e: ast.Expr, off: u32, inout out: Vec(Binding)) {
+    if !contains(e.span, off) { return }
+    match e.kind {
+        Block(b) => block_locals(b, off, &out)
+        World(_, a, span, _, b) => {
+            if contains(b.span, off) {
+                out.push(Binding { name: a.clone(), span: span, world_owner: true })
+                block_locals(b, off, &out)
+            }
+        }
+        Unsafe(b) => block_locals(b, off, &out)
+        Loop(b) => block_locals(b, off, &out)
+        If(c, t, f) => {
+            expr_locals(c, off, &out)
+            block_locals(t, off, &out)
+            opt_locals(f, off, &out)
+        }
+        InlineIf(c, t, f) => {
+            expr_locals(c, off, &out)
+            block_locals(t, off, &out)
+            opt_locals(f, off, &out)
+        }
+        While(c, b) => {
+            expr_locals(c, off, &out)
+            block_locals(b, off, &out)
+        }
+        Match(x, arms) => {
+            expr_locals(x, off, &out)
+            for arm in arms {
+                if contains(arm.span, off) {
+                    pat_bindings(arm.pat, &out)
+                    match arm.guard {
+                        Some(g) => expr_locals(g, off, &out)
+                        None => {}
+                    }
+                    expr_locals(arm.body, off, &out)
+                }
+            }
+        }
+        For(index, pat, iter, body) => {
+            expr_locals(iter, off, &out)
+            if !contains(iter.span, off) {
+                match index {
+                    Some(ix) => out.push(Binding {
+                        name: ix.name.clone(),
+                        span: ix.span,
+                        world_owner: false
+                    })
+                    None => {}
+                }
+                pat_bindings(pat, &out)
+                block_locals(body, off, &out)
+            }
+        }
+        InlineFor(name, range, body) => {
+            expr_locals(range, off, &out)
+            if !contains(range.span, off) {
+                out.push(Binding { name: name.clone(), span: e.span, world_owner: false })
+                block_locals(body, off, &out)
+            }
+        }
+        Lambda(params, _, body) => {
+            for p in params {
+                out.push(Binding { name: p.name.clone(), span: p.span, world_owner: false })
+            }
+            block_locals(body, off, &out)
+        }
+        Call(f, args) => {
+            expr_locals(f, off, &out)
+            for x in args { expr_locals(x, off, &out) }
+        }
+        StructLit(p, fields) => {
+            expr_locals(p, off, &out)
+            for f in fields { expr_locals(f.value, off, &out) }
+        }
+        Tuple(xs) => {
+            for x in xs { expr_locals(x, off, &out) }
+        }
+        Array(xs) => {
+            for x in xs { expr_locals(x, off, &out) }
+        }
+        Field(x, _) => expr_locals(x, off, &out)
+        TupleField(x, _) => expr_locals(x, off, &out)
+        Unary(_, x) => expr_locals(x, off, &out)
+        Cast(x, _) => expr_locals(x, off, &out)
+        Try(x) => expr_locals(x, off, &out)
+        Move(x) => expr_locals(x, off, &out)
+        Comptime(x) => expr_locals(x, off, &out)
+        Return(x) => opt_locals(x, off, &out)
+        Index(x, y) => {
+            expr_locals(x, off, &out)
+            expr_locals(y, off, &out)
+        }
+        Binary(_, x, y) => {
+            expr_locals(x, off, &out)
+            expr_locals(y, off, &out)
+        }
+        ArrayRepeat(x, y) => {
+            expr_locals(x, off, &out)
+            expr_locals(y, off, &out)
+        }
+        Range(x, y, _) => {
+            opt_locals(x, off, &out)
+            opt_locals(y, off, &out)
+        }
+        _ => {}
+    }
+}
+
+// A capitalized name is taken for a variant (`None`), as names are
+// written, since telling them apart needs the matched type.
+fn pat_bindings(p: ast.Pat, inout out: Vec(Binding)) {
+    match p.kind {
+        Name(n, _) => if n.len() > 0 && !(n.as_str()[0] >= 'A' && n.as_str()[0] <= 'Z') {
+            out.push(Binding { name: n.clone(), span: p.span, world_owner: false })
+        }
+        Tuple(ps) => {
+            for q in ps { pat_bindings(q, &out) }
+        }
+        Variant(_, ps) => {
+            for q in ps { pat_bindings(q, &out) }
+        }
+        Struct(_, fields, _) => {
+            for f in fields { pat_bindings(f.pat, &out) }
+        }
+        Or(ps) => {
+            for q in ps { pat_bindings(q, &out) }
+        }
+        _ => {}
+    }
+}

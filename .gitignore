@@ -1,0 +1,5 @@
+/out/
+/.direnv/
+.cache/
+__pycache__/
+vgcore.*

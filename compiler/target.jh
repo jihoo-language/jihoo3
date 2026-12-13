@@ -1,0 +1,147 @@
+// The machines jihoo compiles for, and what a program runs on there.
+
+import host
+
+pub enum Target {
+    X86_64
+    Aarch64
+    Wasm32
+}
+
+impl Target {
+    // The machine this compiler was built for: `host.<target>.jh` says.
+    pub fn host() -> Target {
+        Target.parse(host.NAME).unwrap()
+    }
+
+    pub fn parse(s: str) -> Option(Target) {
+        if s == "x86_64" || s == "x86_64-linux" {
+            Some(Target.X86_64)
+        } else if s == "aarch64" || s == "aarch64-linux" || s == "arm64" {
+            Some(Target.Aarch64)
+        } else if s == "wasm32" || s == "wasm32-wasip1" {
+            Some(Target.Wasm32)
+        } else {
+            None
+        }
+    }
+
+    pub fn wasm(self) -> bool { match self { Wasm32 => true, _ => false } }
+
+    pub fn name(self) -> str {
+        match self {
+            X86_64 => "x86_64"
+            Aarch64 => "aarch64"
+            Wasm32 => "wasm32"
+        }
+    }
+
+    pub fn triple(self) -> str {
+        match self {
+            X86_64 => "x86_64-unknown-linux-gnu"
+            Aarch64 => "aarch64-unknown-linux-gnu"
+            Wasm32 => "wasm32-unknown-wasip1"
+        }
+    }
+
+    // The LLVM triple of a program of `profile`: UEFI applications are
+    // PE/COFF images with the Windows calling convention.
+    pub fn triple_in(self, profile: Profile) -> str {
+        match profile {
+            Uefi => match self {
+                X86_64 => "x86_64-unknown-windows"
+                Aarch64 => "aarch64-unknown-windows"
+                Wasm32 => panic("UEFI requires a native architecture")
+            }
+            _ => self.triple()
+        }
+    }
+}
+
+// What a program runs on, chosen by its root file's attributes: Linux with
+// the C library, Linux through system calls (`#![freestanding]`), or UEFI
+// firmware (`#![uefi]`).
+pub enum Profile {
+    Native
+    Freestanding
+    Uefi
+    Wasi
+}
+
+impl Profile {
+    // The attribute that selects a profile, which is also the suffix of its
+    // files (`std/sys.uefi.jh`).
+    pub fn parse(s: str) -> Option(Profile) {
+        if s == "freestanding" {
+            Some(Profile.Freestanding)
+        } else if s == "uefi" {
+            Some(Profile.Uefi)
+        } else {
+            None
+        }
+    }
+
+    pub fn name(self) -> str {
+        match self {
+            Native => "native"
+            Freestanding => "freestanding"
+            Uefi => "uefi"
+            Wasi => "wasi"
+        }
+    }
+
+    // Without the C library: the compiler writes the entry point and the
+    // memory functions.
+    pub fn bare(self) -> bool {
+        match self {
+            Native => false
+            _ => true
+        }
+    }
+}
+
+// Code generation for a kernel, beyond what the target's Linux ABI allows
+// by default: no red zone (`-mno-red-zone`), since an interrupt on the same
+// stack writes below the stack pointer, and only general registers
+// (`-mgeneral-regs-only`), for code that runs where the floating-point and
+// vector registers are neither enabled nor saved. Each is an attribute of
+// every function the compiler writes.
+pub struct Codegen {
+    pub no_red_zone: bool
+    pub general_regs_only: bool
+    // Native kaguyaOS programs use the x86-64 ABI and a separate syscall table.
+    pub kaguya: bool
+    pub sanitize: Sanitizer
+}
+
+// Instrument native code and link the corresponding sanitizer runtime.
+pub enum Sanitizer {
+    Off
+    // AddressSanitizer: memory used out of bounds, after it is freed, or
+    // twice freed, in `unsafe` code and C alike.
+    Address
+    // ThreadSanitizer: data races between threads.
+    Thread
+}
+
+impl Sanitizer {
+    // Its name, as `-fsanitize=` and `--sanitize=` take it, or "".
+    pub fn name(self) -> str {
+        match self {
+            Off => ""
+            Address => "address"
+            Thread => "thread"
+        }
+    }
+}
+
+impl Codegen {
+    pub fn default() -> Codegen {
+        Codegen {
+            no_red_zone: false,
+            general_regs_only: false,
+            kaguya: false,
+            sanitize: Sanitizer.Off
+        }
+    }
+}

@@ -1,0 +1,606 @@
+// Map(K, V): a hash map, with open addressing and linear probing.
+
+import std.mem
+
+pub struct Map(K: type, V: type) {
+    // Each slot: 0 empty, 1 deleted, or full: 0x80 and the top seven bits of
+    // the key's hash, so that a probe passes most other keys without
+    // reading them.
+    state: Vec(u8)
+    keys: *K
+    vals: *V
+    cap: i64
+    len: i64
+    used: i64
+}
+
+// The state of a full slot whose key has the hash h.
+fn full(h: u64) -> u8 {
+    (h >> 57) as u8 | 0x80
+}
+
+impl(K: Hash + Eq, V: type) Map(K, V) {
+    pub fn new() -> Map(K, V) {
+        Map(K, V) { state: Vec(u8).new(), keys: null, vals: null, cap: 0, len: 0, used: 0 }
+    }
+
+    pub fn len(self) -> i64 {
+        self.len
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.len == 0
+    }
+
+    // The slot of the key, or -1.
+    fn find(self, k: K) -> i64 {
+        if self.cap == 0 {
+            return -1
+        }
+        let mask = self.cap - 1
+        let h = k.hash()
+        let tag = full(h)
+        var i = (h as i64) & mask
+        loop {
+            let s = self.state[i]
+            if s == 0 {
+                return -1
+            }
+            if s == tag && unsafe { (*(self.keys + i)).eq(k) } {
+                return i
+            }
+            i = (i + 1) & mask
+        }
+    }
+
+    pub fn contains(self, k: K) -> bool {
+        self.find(k) >= 0
+    }
+
+    pub fn get(self, k: K) -> Option(ref V) {
+        let i = self.find(k)
+        if i < 0 {
+            return None
+        }
+        unsafe { Some(*(self.vals + i)) }
+    }
+
+    pub fn get_mut(inout self, k: K) -> Option(inout V) {
+        let i = self.find(k)
+        if i < 0 {
+            return None
+        }
+        unsafe { Some(*(self.vals + i)) }
+    }
+
+    pub fn index(self, k: K) -> ref V {
+        let i = self.find(k)
+        if i < 0 {
+            panic("key not in the map")
+        }
+        unsafe { *(self.vals + i) }
+    }
+
+    pub fn index_mut(inout self, k: K) -> inout V {
+        let i = self.find(k)
+        if i < 0 {
+            panic("key not in the map")
+        }
+        unsafe { *(self.vals + i) }
+    }
+
+    // Puts the value under the key; returns the one it replaces.
+    pub fn insert(inout self, sink k: K, sink v: V) -> Option(V) {
+        self.put(k, v).1
+    }
+
+    // `insert`, and the slot the value is in.
+    fn put(inout self, sink k: K, sink v: V) -> (i64, Option(V)) {
+        if (self.used + 1) * 4 > self.cap * 3 {
+            self.grow()
+        }
+        let mask = self.cap - 1
+        let h = k.hash()
+        let tag = full(h)
+        var i = (h as i64) & mask
+        var tomb = -1
+        loop {
+            let s = self.state[i]
+            if s == 0 {
+                break
+            }
+            if s == 1 && tomb < 0 {
+                tomb = i
+            }
+            if s == tag && unsafe { (*(self.keys + i)).eq(k) } {
+                let old = unsafe { mem.replace(&*(self.vals + i), v) }
+                return (i, Some(old))
+            }
+            i = (i + 1) & mask
+        }
+        if tomb >= 0 {
+            i = tomb
+        } else {
+            self.used += 1
+        }
+        self.state[i] = tag
+        unsafe {
+            write(self.keys + i, k)
+            write(self.vals + i, v)
+        }
+        self.len += 1
+        (i, None)
+    }
+
+    pub fn remove(inout self, k: K) -> Option(V) {
+        let i = self.find(k)
+        if i < 0 {
+            return None
+        }
+        self.state[i] = 1
+        self.len -= 1
+        unsafe {
+            mem.drop_at(K, self.keys + i)
+            Some(read(self.vals + i))
+        }
+    }
+
+    // Doubles the table when its keys fill half of it, and otherwise (most
+    // of the used slots are deleted ones) rehashes it at the same size.
+    fn grow(inout self) {
+        let old_cap = self.cap
+        let new_cap = if old_cap == 0 {
+            8
+        } else if (self.len + 1) * 2 > old_cap {
+            old_cap * 2
+        } else {
+            old_cap
+        }
+        let old_state = mem.replace(&self.state, Vec.filled(new_cap, 0 as u8))
+        let old_keys = self.keys
+        let old_vals = self.vals
+        self.cap = self.state.len()
+        unsafe {
+            self.keys = mem.alloc(K, self.cap)
+            self.vals = mem.alloc(V, self.cap)
+        }
+        self.len = 0
+        self.used = 0
+        let mask = self.cap - 1
+        for i in 0..old_cap {
+            if old_state[i] >= 0x80 {
+                unsafe {
+                    let k = read(old_keys + i)
+                    let h = k.hash()
+                    var j = (h as i64) & mask
+                    while self.state[j] != 0 {
+                        j = (j + 1) & mask
+                    }
+                    self.state[j] = full(h)
+                    write(self.keys + j, k)
+                    write(self.vals + j, read(old_vals + i))
+                }
+                self.len += 1
+                self.used += 1
+            }
+        }
+        unsafe {
+            mem.dealloc(K, old_keys, old_cap)
+            mem.dealloc(V, old_vals, old_cap)
+        }
+    }
+
+    // The keys, in no particular order.
+    pub fn keys(self) -> Vec(ref K) {
+        var out = Vec(ref K).with_capacity(self.len)
+        for i in 0..self.cap {
+            if self.state[i] >= 0x80 {
+                unsafe { out.push(*(self.keys + i)) }
+            }
+        }
+        out
+    }
+
+    // The values, in the order of `keys`.
+    pub fn values(self) -> Vec(ref V) {
+        var out = Vec(ref V).with_capacity(self.len)
+        for i in 0..self.cap {
+            if self.state[i] >= 0x80 {
+                unsafe { out.push(*(self.vals + i)) }
+            }
+        }
+        out
+    }
+
+    // Borrows the entries one by one, as `(key, value)`, in the order of
+    // `keys`: `for e in m` and `for e in m.iter()`.
+    pub fn iter(self) -> Iter(K, V) {
+        Iter(K, V) { state: self.state.as_slice(), keys: self.keys, vals: self.vals, next: 0 }
+    }
+
+    // The value under the key, put there first if the key is missing:
+    // `m.get_or_insert(word, 0) += 1`.
+    pub fn get_or_insert(inout self, sink k: K, sink v: V) -> inout V {
+        var i = self.find(k)
+        if i < 0 {
+            i = self.put(k, v).0
+        }
+        unsafe { *(self.vals + i) }
+    }
+
+    // Removes every entry, keeping the allocation.
+    pub fn clear(inout self) {
+        for i in 0..self.cap {
+            if self.state[i] >= 0x80 {
+                unsafe {
+                    mem.drop_at(K, self.keys + i)
+                    mem.drop_at(V, self.vals + i)
+                }
+            }
+            self.state[i] = 0
+        }
+        self.len = 0
+        self.used = 0
+    }
+}
+
+// Borrows the entries of a `Map` one by one.
+#[view]
+pub struct Iter(K: type, V: type) {
+    state: [u8]
+    keys: *K
+    vals: *V
+    next: i64
+}
+
+impl(K: type, V: type) Iterator for Iter(K, V) {
+    type Item = (ref K, ref V)
+
+    fn next(inout self) -> Option((ref K, ref V)) {
+        while self.next < self.state.len {
+            let i = self.next
+            self.next += 1
+            if self.state[i] >= 0x80 {
+                return unsafe { Some((*(self.keys + i), *(self.vals + i))) }
+            }
+        }
+        None
+    }
+}
+
+impl(K: type, V: type) Drop for Map(K, V) {
+    fn drop(inout self) {
+        for i in 0..self.cap {
+            if self.state[i] >= 0x80 {
+                unsafe {
+                    mem.drop_at(K, self.keys + i)
+                    mem.drop_at(V, self.vals + i)
+                }
+            }
+        }
+        unsafe {
+            mem.dealloc(K, self.keys, self.cap)
+            mem.dealloc(V, self.vals, self.cap)
+        }
+    }
+}
+
+impl(K: Hash + Eq + Clone, V: Clone) Clone for Map(K, V) {
+    fn clone(self) -> Map(K, V) {
+        var out = Map(K, V).new()
+        for (k, v) in self.iter() {
+            out.insert(k.clone(), v.clone())
+        }
+        out
+    }
+}
+
+// Equal when they have the same keys, each with an equal value.
+impl(K: Hash + Eq, V: Eq) Eq for Map(K, V) {
+    fn eq(self, other: Map(K, V)) -> bool {
+        if self.len != other.len {
+            return false
+        }
+        for (k, v) in self.iter() {
+            match other.get(k) {
+                Some(w) => if !v.eq(w) { return false }
+                None => return false
+            }
+        }
+        true
+    }
+}
+
+// `{k: v, ...}`, in no particular order.
+impl(K: Hash + Eq + Show, V: Show) Show for Map(K, V) {
+    fn show(self, inout out: String) {
+        out.push('{')
+        var first = true
+        for (k, v) in self.iter() {
+            if !first {
+                out.push_str(", ")
+            }
+            first = false
+            k.show(&out)
+            out.push_str(": ")
+            v.show(&out)
+        }
+        out.push('}')
+    }
+}
+
+// Set(T): distinct values, with `Hash` and `Eq`: a `Map(T, ())`.
+pub struct Set(T: type) {
+    map: Map(T, ())
+}
+
+impl(T: Hash + Eq) Set(T) {
+    pub fn new() -> Set(T) {
+        Set(T) { map: Map(T, ()).new() }
+    }
+
+    pub fn len(self) -> i64 {
+        self.map.len()
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.map.is_empty()
+    }
+
+    // Adds the value; false if it was there already (and is kept).
+    pub fn insert(inout self, sink x: T) -> bool {
+        if self.map.contains(x) {
+            return false
+        }
+        self.map.insert(x, ())
+        true
+    }
+
+    pub fn contains(self, x: T) -> bool {
+        self.map.contains(x)
+    }
+
+    // Removes the value; false if it was not there.
+    pub fn remove(inout self, x: T) -> bool {
+        self.map.remove(x).is_some()
+    }
+
+    pub fn clear(inout self) {
+        self.map.clear()
+    }
+
+    // Borrows the values one by one, in no particular order: `for x in s`.
+    pub fn iter(self) -> SetIter(T) {
+        SetIter(T) { inner: self.map.iter() }
+    }
+
+    // The values, in the order of `iter`.
+    pub fn values(self) -> Vec(ref T) {
+        self.map.keys()
+    }
+
+    // Whether every value of this set is in `other`.
+    pub fn is_subset(self, other: Set(T)) -> bool {
+        for x in self.iter() {
+            if !other.contains(x) {
+                return false
+            }
+        }
+        true
+    }
+}
+
+impl(T: Hash + Eq + Clone) Set(T) {
+    // The values in this set or `other`, in both, or in this one only.
+    pub fn union(self, other: Set(T)) -> Set(T) {
+        var out = self.clone()
+        for x in other.iter() {
+            out.insert(x.clone())
+        }
+        out
+    }
+
+    pub fn intersection(self, other: Set(T)) -> Set(T) {
+        var out = Set(T).new()
+        for x in self.iter() {
+            if other.contains(x) {
+                out.insert(x.clone())
+            }
+        }
+        out
+    }
+
+    pub fn difference(self, other: Set(T)) -> Set(T) {
+        var out = Set(T).new()
+        for x in self.iter() {
+            if !other.contains(x) {
+                out.insert(x.clone())
+            }
+        }
+        out
+    }
+}
+
+// Borrows the values of a `Set` one by one.
+#[view]
+pub struct SetIter(T: type) {
+    inner: Iter(T, ())
+}
+
+impl(T: type) Iterator for SetIter(T) {
+    type Item = ref T
+
+    fn next(inout self) -> Option(ref T) {
+        match self.inner.next() {
+            Some((k, _)) => Some(k)
+            None => None
+        }
+    }
+}
+
+impl(T: Hash + Eq + Clone) Clone for Set(T) {
+    fn clone(self) -> Set(T) {
+        Set(T) { map: self.map.clone() }
+    }
+}
+
+impl(T: Hash + Eq) Eq for Set(T) {
+    fn eq(self, other: Set(T)) -> bool {
+        self.len() == other.len() && self.is_subset(other)
+    }
+}
+
+impl(T: Hash + Eq + Show) Show for Set(T) {
+    fn show(self, inout out: String) {
+        out.push('{')
+        var first = true
+        for x in self.iter() {
+            if !first {
+                out.push_str(", ")
+            }
+            first = false
+            x.show(&out)
+        }
+        out.push('}')
+    }
+}
+
+impl(T: Hash + Eq) Default for Set(T) {
+    fn default() -> Set(T) {
+        Set(T).new()
+    }
+}
+
+impl(K: Hash + Eq, V: type) Default for Map(K, V) {
+    fn default() -> Map(K, V) {
+        Map(K, V).new()
+    }
+}
+
+#[test]
+fn insert_get_and_replace() {
+    var m = Map(i64, i64).new()
+    assert(m.is_empty() && m.get(1).is_none(), "empty")
+    for i in 0..200 {
+        assert(m.insert(i, i * 2).is_none(), "new key")
+    }
+    assert(m.len() == 200 && m[150] == 300 && m.contains(199) && !m.contains(200), "200 keys")
+    assert(m.insert(7, 0) == Some(14) && m[7] == 0 && m.len() == 200, "replaced")
+    match m.get_mut(8) {
+        Some(x) => x += 1
+        None => assert(false, "8 is there")
+    }
+    m[9] += 5
+    assert(m[8] == 17 && m[9] == 23, "changed in place")
+}
+
+#[test]
+fn remove_keeps_the_rest() {
+    var m = Map(String, i64).new()
+    for i in 0..50 {
+        m.insert(i.to_string(), i)
+    }
+    for i in 0..50 {
+        if i % 3 == 0 {
+            assert(m.remove(i.to_string()) == Some(i), "removed")
+        }
+    }
+    assert(m.len() == 33 && m.remove(String.from("0")).is_none(), "33 left")
+    for i in 0..50 {
+        assert(m.contains(i.to_string()) == (i % 3 != 0), "the others remain")
+    }
+    assert(m.keys().len() == 33, "keys")
+}
+
+#[test]
+fn churn_reuses_the_table() {
+    // A window of 100 keys slides over 100000: deleted slots are cleaned up
+    // by rehashing at the same size, not by doubling the table each time.
+    var m = Map(i64, i64).new()
+    for i in 0..100000 {
+        m.insert(i, i * 2)
+        if i >= 100 {
+            assert(m.remove(i - 100) == Some(i * 2 - 200), "removed")
+        }
+    }
+    assert(m.len() == 100 && m.cap <= 256, "size")
+    for i in 99900..100000 {
+        assert(m[i] == i * 2, "kept")
+    }
+    assert(!m.contains(99899), "gone")
+}
+
+#[test]
+fn iterate_and_clear() {
+    var m = Map(String, i64).new()
+    for i in 0..40 {
+        m.insert(i.to_string(), i)
+    }
+    m.remove(String.from("7"))
+    var sum = 0
+    var count = 0
+    for (k, v) in m {
+        assert(k.as_str() == v.to_string().as_str(), "the key's value")
+        sum += v
+        count += 1
+    }
+    assert(count == 39 && sum == 780 - 7, "every entry once")
+    var values = 0
+    for v in m.values() { values += v }
+    assert(values == sum && m.values().len() == m.keys().len(), "values")
+    m.clear()
+    assert(m.is_empty() && m.get(String.from("1")).is_none(), "cleared")
+    var again = 0
+    for _ in m.iter() { again += 1 }
+    assert(again == 0, "nothing left")
+    m.insert(String.from("x"), 5)
+    assert(m.len() == 1 && m["x"] == 5, "usable after clear")
+}
+
+#[test]
+fn get_or_insert_counts() {
+    var m = Map(String, i64).new()
+    for w in "a b a c a b".split(" ") {
+        m.get_or_insert(w.to_string(), 0) += 1
+    }
+    assert(m.len() == 3 && m["a"] == 3 && m["b"] == 2 && m["c"] == 1, "counts")
+}
+
+#[test]
+fn maps_clone_compare_and_show() {
+    var m = Map(String, i64).new()
+    m.insert(String.from("x"), 1)
+    let c = m.clone()
+    assert(c == m && c["x"] == 1, "clone")
+    m.insert(String.from("x"), 2)
+    assert(c != m, "a changed value")
+    var one = Map(i64, i64).new()
+    one.insert(7, 8)
+    var shown = String.new()
+    one.show(&shown)
+    assert(shown == "{7: 8}", "show")
+}
+
+#[test]
+fn sets() {
+    var s = Set(String).new()
+    assert(s.insert(String.from("a")) && s.insert(String.from("b")), "new values")
+    assert(!s.insert(String.from("a")) && s.len() == 2, "a value once")
+    assert(s.contains(String.from("b")) && !s.contains(String.from("z")), "contains")
+    var n = 0
+    for x in s {
+        assert(x == "a" || x == "b", "iterated")
+        n += 1
+    }
+    assert(n == 2 && s.values().len() == 2, "iter")
+    var t = Set(String).new()
+    t.insert(String.from("b"))
+    t.insert(String.from("c"))
+    assert(s.union(t).len() == 3 && s.intersection(t).len() == 1, "union, intersection")
+    assert(s.difference(t).contains(String.from("a")) && s.difference(t).len() == 1, "difference")
+    assert(s.intersection(t).is_subset(s) && !s.is_subset(t), "subset")
+    assert(s.clone() == s && s != t, "eq")
+    assert(s.remove(String.from("a")) && !s.remove(String.from("a")) && s.len() == 1, "remove")
+    s.clear()
+    assert(s.is_empty(), "clear")
+}

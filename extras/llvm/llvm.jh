@@ -1,0 +1,3578 @@
+// Code generation: MIR to LLVM IR text, consumed by the LLVM C API. The Rust
+// compiler's `llvm.rs`.
+//
+// Simple on purpose: every local is an alloca, every field a byte offset,
+// every aggregate copy a memcpy; mem2reg and SROA turn that into registers.
+// Internal aggregates go by pointer and return through `sret`; cabi.jh
+// classifies C signatures into register groups or indirect storage. Borrows
+// are pointers marked `noalias` (an `inout` parameter cannot alias anything:
+// the checker made sure).
+
+import std.mem
+import diag
+import debug_source
+import fmt
+import lex
+import mir
+import target
+import types
+import cabi
+import wasm
+
+type Op = lex.Op
+type Target = target.Target
+type TyKind = types.TyKind
+type Types = types.Types
+type Body = mir.Body
+type Place = mir.Place
+type Proj = mir.Proj
+type Operand = mir.Operand
+type Rvalue = mir.Rvalue
+type Const = mir.Const
+type Stmt = mir.Stmt
+type Term = mir.Term
+type Callee = mir.Callee
+type Intrinsic = mir.Intrinsic
+type ParamPass = mir.ParamPass
+
+pub struct Gen {
+    p: mir.Program
+    out: String
+    globals: String
+    strs: Map(String, i64)
+    slices: Map((String, i64), i64)
+    drop_glue: Map(u32, String)
+    // Each table of `dyn` functions, by its functions.
+    vtables: Map(String, String)
+    glue_todo: Vec(u32)
+    nstr: i64
+    // Declarations of functions defined elsewhere, in the order first
+    // needed, and their names.
+    declared: Vec(String)
+    declared_names: Map(String, bool)
+    // With `-g`: where source positions are, and the metadata written so
+    // far (numbered from 0), its files and the locations already made.
+    dbg: DebugInfo
+    debugging: bool
+    meta: String
+    nmeta: i64
+    dcu: i64
+    dty: i64
+    dfiles: Map(u32, i64)
+    dnodes: Map(String, i64)
+    // The `DIType` of each type described so far, -1 for one with no
+    // values.
+    dtypes: Map(u32, i64)
+}
+
+type DebugInfo = debug_source.Info
+
+pub fn debug_info(sources: diag.Sources, dir: str, optimized: bool) -> DebugInfo {
+    debug_source.open(sources, dir, optimized)
+}
+
+// An operand's value: a scalar in a register, or an aggregate in memory.
+enum V {
+    Imm(String)
+    Mem(String)
+    Zst
+    // All zero bytes (aggregates).
+    Zero
+}
+
+impl Clone for V {
+    fn clone(self) -> V {
+        match self {
+            Imm(x) => V.Imm(x.clone())
+            Mem(x) => V.Mem(x.clone())
+            Zst => V.Zst
+            Zero => V.Zero
+        }
+    }
+}
+
+// (Rust's `FnCx` also has a trap block, which nothing sets.)
+struct FnCx {
+    body: String
+    // The allocas of temporaries, written at the start of the entry block:
+    // one in a later block would take more stack each time a loop ran it.
+    allocas: String
+    tmp: i64
+    locals: Vec(String)
+    sret: Option(String)
+    // The label of the block being written (for phis): Rust's
+    // `label_block` finds it in the text.
+    label: String
+    // With `-g`: the function's `DISubprogram` and file, and the location
+    // attached to every instruction (`, !dbg !N`), empty without one.
+    scope: i64
+    scope_file: u32
+    dbg: String
+    // The `DILexicalBlock`s of the function's variables: from a
+    // declaration to the end of its block (byte offsets in `scope_file`),
+    // outer ones first.
+    blocks: Vec((u32, u32, i64))
+}
+
+struct ArrayLoop {
+    id: String
+    i: String
+    inext: String
+    element: String
+}
+
+impl FnCx {
+    fn new(tmp: i64) -> FnCx {
+        FnCx {
+            body: String.new(),
+            allocas: String.new(),
+            tmp: tmp,
+            locals: Vec(String).new(),
+            sret: None,
+            label: String.from("entry"),
+            scope: -1,
+            scope_file: 0,
+            dbg: String.new(),
+            blocks: Vec((u32, u32, i64)).new()
+        }
+    }
+
+    fn t(inout self) -> String {
+        self.tmp += 1
+        "%t" + fmt.n(self.tmp as i128)
+    }
+
+    fn line(inout self, s: str) {
+        if self.dbg.len() == 0 {
+            self.body.push_str("  ")
+            self.body.push_str(s)
+            self.body.push('\n')
+            return
+        }
+        // Every instruction gets the location, labels do not.
+        for l in s.line_iter() {
+            self.body.push_str("  ")
+            self.body.push_str(l)
+            if !l.ends_with(":") { self.body.push_str(self.dbg.as_str()) }
+            self.body.push('\n')
+        }
+    }
+
+    // A counted loop for a nonempty array. Its body must stay in this block.
+    // Count elements so even zero-sized values run their destructor once each.
+    fn array_loop(inout self, dst: str, es: u64) -> ArrayLoop {
+        let id = self.id()
+        let i = self.t()
+        let inext = self.t()
+        let cur = self.label.clone()
+        self.line(fmt.f("br label %{}.head", [id.as_str()]).as_str())
+        self.block((id.as_str() + ".head").as_str())
+        self.line(fmt.f(
+            "{} = phi i64 [ 0, %{} ], [ {}, %{}.head ]",
+            [i.as_str(), cur.as_str(), inext.as_str(), id.as_str()]
+        ).as_str())
+        let off = self.t()
+        self.line(fmt.f(
+            "{} = mul i64 {}, {}",
+            [off.as_str(), i.as_str(), fmt.n(es as i128).as_str()]
+        ).as_str())
+        let p = self.t()
+        self.line(fmt.f(
+            "{} = getelementptr inbounds i8, ptr {}, i64 {}",
+            [p.as_str(), dst, off.as_str()]
+        ).as_str())
+        ArrayLoop { id, i, inext, element: p }
+    }
+
+    fn finish_array_loop(inout self, sink info: ArrayLoop, n: u64) {
+        let ArrayLoop { id, i, inext, .. } = info
+        self.line(fmt.f("{} = add i64 {}, 1", [inext.as_str(), i.as_str()]).as_str())
+        let c = self.t()
+        self.line(fmt.f(
+            "{} = icmp ult i64 {}, {}",
+            [c.as_str(), inext.as_str(), fmt.n(n as i128).as_str()]
+        ).as_str())
+        self.line(fmt.f(
+            "br i1 {}, label %{}.head, label %{}.done",
+            [c.as_str(), id.as_str(), id.as_str()]
+        ).as_str())
+        self.block((id.as_str() + ".done").as_str())
+    }
+
+    // A temporary of `size` bytes, allocated once at the function's entry.
+    fn alloca(inout self, size: u64, align: u64) -> String {
+        let p = self.t()
+        self.allocas.push_str(fmt.f(
+            "  {} = alloca [{} x i8], align {}\n",
+            [
+                p.as_str(),
+                fmt.n((if size == 0 { 1 as u64 } else { size }) as i128).as_str(),
+                fmt.n(align as i128).as_str()
+            ]
+        ).as_str())
+        p
+    }
+
+    // Starts a block.
+    fn block(inout self, l: str) {
+        self.body.push_str(l)
+        self.body.push_str(":\n")
+        self.label = String.from(l)
+    }
+
+    // A fresh name for labels: a temporary's number.
+    fn id(inout self) -> String {
+        let t = self.t()
+        String.from(t.as_str()[1..t.len()])
+    }
+}
+
+pub fn esc(s: str) -> String {
+    var out = String.new()
+    for b in s {
+        if b > ' ' && b <= '~' && b != '"' && b != '\\' || b == ' ' {
+            out.push(b)
+        } else {
+            out.push('\\')
+            push_hex(&out, b as u64, 2)
+        }
+    }
+    out
+}
+
+// `v` in `digits` uppercase hexadecimal digits.
+fn push_hex(inout out: String, v: u64, digits: i64) {
+    var i = digits
+    while i > 0 {
+        i -= 1
+        let d = ((v >> ((i * 4) as u64)) & 15) as u8
+        out.push(if d < 10 { '0' + d } else { 'A' + d - 10 })
+    }
+}
+
+// A global's name. LLVM keeps names starting `llvm.` for its intrinsics;
+// only the functions of a module named `llvm` get such a symbol (source
+// names have no dots), and they get a `_` in front.
+fn sym(s: str) -> String {
+    var out = String.from("@\"")
+    if s.starts_with("llvm.") {
+        out.push('_')
+    }
+    for b in s {
+        out.push(if b == '"' { '_' } else { b })
+    }
+    out.push('"')
+    out
+}
+
+fn join(xs: Vec(String), sep: str) -> String {
+    var s = String.new()
+    for i, x in xs {
+        if i > 0 {
+            s.push_str(sep)
+        }
+        s.push_str(x.as_str())
+    }
+    s
+}
+
+fn is_internal(l: mir.Linkage) -> bool {
+    match l {
+        Internal => true
+        _ => false
+    }
+}
+
+fn is_borrow(p: ParamPass) -> bool {
+    p == ParamPass.Borrow
+}
+
+pub fn emit(sink p: mir.Program) -> String {
+    let none = DebugInfo {
+        paths: Vec(String).new(),
+        starts: Vec(Vec(u32)).new(),
+        dir: String.new(),
+        optimized: false,
+        gdb_script: String.new()
+    }
+    generate(p, none, false)
+}
+
+// The program's LLVM IR with debug information: line tables that say which
+// line of the sources each instruction comes from.
+pub fn emit_debug(sink p: mir.Program, sink d: DebugInfo) -> String {
+    generate(p, d, true)
+}
+
+fn generate(sink p: mir.Program, sink d: DebugInfo, debugging: bool) -> String {
+    var g = Gen {
+        p: p
+        out: String.new()
+        globals: String.new()
+        strs: Map(String, i64).new()
+        slices: Map((String, i64), i64).new()
+        drop_glue: Map(u32, String).new()
+        vtables: Map(String, String).new()
+        glue_todo: Vec(u32).new()
+        nstr: 0
+        declared: Vec(String).new()
+        declared_names: Map(String, bool).new()
+        dbg: d
+        debugging: debugging
+        meta: String.new()
+        nmeta: 0
+        dcu: -1
+        dty: -1
+        dfiles: Map(u32, i64).new()
+        dnodes: Map(String, i64).new()
+        dtypes: Map(u32, i64).new()
+    }
+    g.emit()
+}
+
+impl Gen {
+    // The LLVM type of a scalar in a register.
+    fn scalar(self, t: u32) -> String {
+        match self.p.types.kind(t) {
+            Bool => String.from("i1")
+            WorldId(_) => String.from("i32")
+            Int(i) => "i" + fmt.n(i.bits as i128)
+            Float(b) => String.from(if b == 32 { "float" } else { "double" })
+            Ptr(_) | Ref(_) | RefMut(_) | FnPtr(_) => String.from("ptr")
+            _ => panic("not a scalar")
+        }
+    }
+
+    // Keep direct calls, function pointers and C callbacks on the same
+    // scalar ABI. AArch64 does not use these extension attributes.
+    fn scalar_ext(self, t: u32) -> str {
+        match self.p.target {
+            Aarch64 => return ""
+            _ => {}
+        }
+        match self.p.types.kind(t) {
+            Bool => "zeroext"
+            Int(i) => if i.bits < 32 { if i.signed { "signext" } else { "zeroext" } } else { "" }
+            _ => ""
+        }
+    }
+
+    fn scalar_result(self, t: u32) -> String {
+        let ext = self.scalar_ext(t)
+        if ext.len == 0 { self.scalar(t) } else { ext + " " + self.scalar(t).as_str() }
+    }
+
+    fn scalar_param(self, t: u32) -> String {
+        let ext = self.scalar_ext(t)
+        if ext.len == 0 { self.scalar(t) } else { self.scalar(t) + " " + ext }
+    }
+
+    // The LLVM type of a scalar in memory (bools are bytes).
+    fn mem_scalar(self, t: u32) -> String {
+        if t == types.BOOL { String.from("i8") } else { self.scalar(t) }
+    }
+
+    fn is_scalar(self, t: u32) -> bool {
+        self.p.types.is_scalar(t)
+    }
+
+    fn size(inout self, t: u32) -> u64 {
+        self.p.types.layout(t).size
+    }
+
+    fn align(inout self, t: u32) -> u64 {
+        self.p.types.layout(t).align
+    }
+
+    fn is_zst(inout self, t: u32) -> bool {
+        self.p.types.is_zst(t)
+    }
+
+    fn emit(inout self) -> String {
+        let triple = self.p.target.triple_in(self.p.profile)
+        var head = String.from("; jihoo\n")
+        head.push_str(fmt.f("target triple = \"{}\"\n\n", [triple]).as_str())
+        self.globals.push_str(
+            "@jihoo.argc = internal global i64 0\n@jihoo.argv = internal global ptr null\n"
+        )
+        match self.p.profile {
+            Uefi => self.globals.push_str(
+                "@jihoo.efi.image = internal global ptr null\n@jihoo.efi.system_table = internal global ptr null\n"
+            )
+            _ => {}
+        }
+        // With -g, the pretty printers as an inline script gdb loads from
+        // the executable (0x04: Python text, its name, a newline, the text).
+        let script = mem.replace(&self.dbg.gdb_script, String.new())
+        let elf = match self.p.profile {
+            Uefi | Wasi => false
+            _ => true
+        }
+        if self.debugging && script.len() > 0 && elf {
+            let name = "gdb.inlined-script.jihoo"
+            let n = 1 + name.len + 1 + script.len() + 1
+            self.globals.push_str(fmt.f(
+                "@jihoo.gdb_scripts = linkonce_odr unnamed_addr constant [{} x i8] c\"\\04{}\\0A{}\\00\", section \".debug_gdb_scripts\", align 1\n@llvm.used = appending global [1 x ptr] [ptr @jihoo.gdb_scripts], section \"llvm.metadata\"\n",
+                [fmt.n(n as i128).as_str(), name, esc(script.as_str()).as_str()]
+            ).as_str())
+        }
+        for i in 0..self.p.statics.len() {
+            let name = self.p.statics[i].symbol.clone()
+            let t = self.p.statics[i].ty
+            let c = self.p.statics[i].value.clone()
+            if name.len() == 0 {
+                continue
+            }
+            var size = self.size(t)
+            if size == 0 {
+                size = 1
+            }
+            let align = self.align(t)
+            let scalar = self.is_scalar(t)
+            let zeros = fmt.f("[{} x i8] zeroinitializer", [fmt.n(size as i128).as_str()])
+            let init = match c.clone() {
+                Zeroed(_) | Zst(_) => zeros
+                Null(_) => String.from("ptr null")
+                Int(v, _) => if scalar { self.mem_scalar(t) + " " + fmt.n(v) } else { zeros }
+                Bool(b) => if scalar { "i8 " + (if b { "1" } else { "0" }) } else { zeros }
+                Float(_, _) => if scalar {
+                    match self.constant(c) {
+                        Imm(x) => self.scalar(t) + " " + x
+                        _ => panic("float constant")
+                    }
+                } else {
+                    zeros
+                }
+                Bytes(b, _) => {
+                    var bytes = b.clone()
+                    while (bytes.len() as u64) < size {
+                        bytes.push(0)
+                    }
+                    let bs = bytes.as_slice()
+                    let s = unsafe { make_str(bs.ptr, bs.len) }
+                    fmt.f(
+                        "[{} x i8] c\"{}\"",
+                        [fmt.n(bytes.len() as i128).as_str(), esc(s).as_str()]
+                    )
+                }
+                Str(s) => {
+                    let (g, len) = self.str_global(s.as_str())
+                    fmt.f(
+                        "{ ptr, i64 } { ptr {}, i64 {} }",
+                        [g.as_str(), fmt.n(len as i128).as_str()]
+                    )
+                }
+                Slice(b, len, _) => {
+                    let n = fmt.n(self.nstr as i128)
+                    self.nstr += 1
+                    let bs = b.as_slice()
+                    let s = unsafe { make_str(bs.ptr, bs.len) }
+                    self.globals.push_str(fmt.f(
+                        "@.bytes.{} = private unnamed_addr constant [{} x i8] c\"{}\", align 16\n",
+                        [n.as_str(), fmt.n(b.len() as i128).as_str(), esc(s).as_str()]
+                    ).as_str())
+                    fmt.f(
+                        "{ ptr, i64 } { ptr @.bytes.{}, i64 {} }",
+                        [n.as_str(), fmt.n(len as i128).as_str()]
+                    )
+                }
+                _ => panic("static initializer")
+            }
+            self.globals.push_str(fmt.f(
+                "{} = internal global {}, align {}\n",
+                [sym(name.as_str()).as_str(), init.as_str(), fmt.n(align as i128).as_str()]
+            ).as_str())
+        }
+        // An `extern fn` whose symbol an `export fn` of this program defines
+        // (sema checked that the signatures agree) calls the definition: it
+        // needs no declaration.
+        for f in self.p.fns {
+            if f.body.is_some() && !is_internal(f.linkage) {
+                self.declared_names.insert(f.symbol.clone(), true)
+            }
+        }
+        if self.p.target.wasm() {
+            self.out.push_str(wasm.MEMORY)
+            for name in [
+                "jihoo_heap_base",
+                "jihoo_memory_size",
+                "jihoo_memory_grow",
+                "jihoo_set_args"
+            ] {
+                self.declared_names.insert(name.to_string(), true)
+            }
+        }
+        self.debug_start()
+        for i in 0..self.p.fns.len() {
+            self.function(i as u32)
+        }
+        while self.glue_todo.len() > 0 {
+            let t = self.glue_todo.pop().unwrap()
+            self.glue(t)
+        }
+        self.entry()
+        self.runtime()
+        var decls = String.new()
+        for d in self.declared {
+            decls.push_str(d.as_str())
+            decls.push('\n')
+        }
+        let attrs = attributes(self.p.codegen, self.p.target, self.p.profile)
+        let body = if attrs.len() == 0 {
+            mem.replace(&self.out, String.new())
+        } else {
+            with_attributes(self.out.as_str(), attrs.as_str())
+        }
+        let meta = self.debug_end()
+        head + self.globals.as_str() + "\n" + decls.as_str() + "\n" + body.as_str() + meta.as_str()
+    }
+
+    // ---- debug information (`-g`) ----
+
+    // A new numbered metadata node.
+    fn md(inout self, node: str) -> i64 {
+        let n = self.nmeta
+        self.nmeta += 1
+        self.meta.push_str(fmt.f("!{} = {}\n", [fmt.n(n as i128).as_str(), node]).as_str())
+        n
+    }
+
+    // The `DIFile` of a source file.
+    fn dfile(inout self, file: u32) -> i64 {
+        match self.dfiles.get(file) {
+            Some(n) => return n
+            None => {}
+        }
+        let path = esc(self.dbg.paths[file as i64].as_str())
+        let dir = if self.dbg.paths[file as i64].as_str().starts_with("/") {
+            String.new()
+        } else {
+            esc(self.dbg.dir.as_str())
+        }
+        let n = self.md(fmt.f(
+            "!DIFile(filename: \"{}\", directory: \"{}\")",
+            [path.as_str(), dir.as_str()]
+        ).as_str())
+        self.dfiles.insert(file, n)
+        n
+    }
+
+    // The compile unit and the type every function is given, once.
+    fn debug_start(inout self) {
+        if !self.debugging { return }
+        let file = self.dfile(0)
+        let optimized = if self.dbg.optimized { "true" } else { "false" }
+        self.dcu = self.md(fmt.f(
+            "distinct !DICompileUnit(language: DW_LANG_C99, file: !{}, producer: \"jihoo\", isOptimized: {}, runtimeVersion: 0, emissionKind: FullDebug)",
+            [fmt.n(file as i128).as_str(), optimized]
+        ).as_str())
+        let none = self.md("!{null}")
+        self.dty = self.md(fmt.f(
+            "!DISubroutineType(types: !{})",
+            [fmt.n(none as i128).as_str()]
+        ).as_str())
+    }
+
+    // The named metadata that points at the compile unit, and every node.
+    fn debug_end(inout self) -> String {
+        if !self.debugging { return String.new() }
+        let dwarf = self.md("!{i32 7, !\"Dwarf Version\", i32 5}")
+        let version = self.md("!{i32 2, !\"Debug Info Version\", i32 3}")
+        var s = String.from("\n")
+        s.push_str("!llvm.dbg.cu = !{!")
+        s.push_str(fmt.n(self.dcu as i128).as_str())
+        s.push_str("}\n!llvm.module.flags = !{!")
+        s.push_str(fmt.n(dwarf as i128).as_str())
+        s.push_str(", !")
+        s.push_str(fmt.n(version as i128).as_str())
+        s.push_str("}\n")
+        s.push_str(self.meta.as_str())
+        s
+    }
+
+    // A function's `DISubprogram`, which its `define` line ends with; its
+    // line is the location of its instructions until a statement has one.
+    fn debug_function(inout self, inout cx: FnCx, f: u32) -> String {
+        if !self.debugging { return String.new() }
+        let span = self.p.fns[f as i64].span
+        if span.file as i64 >= self.dbg.paths.len() { return String.new() }
+        let file = self.dfile(span.file)
+        let (line, _) = self.dbg.line_col(span.file, span.lo)
+        let local = if is_internal(self.p.fns[f as i64].linkage) {
+            " | DISPFlagLocalToUnit"
+        } else {
+            ""
+        }
+        // The source name only: given a `linkageName`, debuggers look
+        // functions up by the symbol (`main.area.1`), and `break area`
+        // would find nothing. The symbol stays in the symbol table.
+        let name = esc(self.p.fns[f as i64].name.as_str())
+        let fl = fmt.n(file as i128)
+        let ln = fmt.n(line as i128)
+        let sp = self.md(fmt.f(
+            "distinct !DISubprogram(name: \"{}\", scope: !{}, file: !{}, line: {}, type: !{}, scopeLine: {}, flags: DIFlagPrototyped, spFlags: DISPFlagDefinition{}, unit: !{})",
+            [
+                name.as_str(),
+                fl.as_str(),
+                fl.as_str(),
+                ln.as_str(),
+                fmt.n(self.dty as i128).as_str(),
+                ln.as_str(),
+                local,
+                fmt.n(self.dcu as i128).as_str()
+            ]
+        ).as_str())
+        cx.scope = sp
+        cx.scope_file = span.file
+        self.locate(&cx, span)
+        " !dbg !" + fmt.n(sp as i128)
+    }
+
+    // Attaches a span's line and column to the instructions written next.
+    fn locate(inout self, inout cx: FnCx, span: diag.Span) {
+        if cx.scope < 0 { return }
+        if span.file as i64 >= self.dbg.paths.len() { return }
+        let (line, col) = self.dbg.line_col(span.file, span.lo)
+        // Code from another file (an inlined closure, derived code) is in
+        // a `DILexicalBlockFile` of that file; code of this one in the
+        // innermost lexical block around it.
+        var scope = cx.scope
+        if span.file == cx.scope_file {
+            scope = innermost(cx.blocks.as_slice(), span.lo, cx.scope)
+        }
+        if span.file != cx.scope_file {
+            let key = "f" + fmt.n(cx.scope as i128).as_str() + ":" + fmt.n(
+                span.file as i128
+            ).as_str()
+            match self.dnodes.get(key.clone()) {
+                Some(n) => scope = n
+                None => {
+                    let file = self.dfile(span.file)
+                    scope = self.md(fmt.f(
+                        "!DILexicalBlockFile(scope: !{}, file: !{}, discriminator: 0)",
+                        [fmt.n(cx.scope as i128).as_str(), fmt.n(file as i128).as_str()]
+                    ).as_str())
+                    self.dnodes.insert(key, scope)
+                }
+            }
+        }
+        let key = "l" + fmt.n(scope as i128).as_str() + ":" + fmt.n(line as i128).as_str() + ":" +
+            fmt.n(col as i128).as_str()
+        var n: i64 = 0
+        match self.dnodes.get(key.clone()) {
+            Some(m) => n = m
+            None => {
+                n = self.md(fmt.f(
+                    "!DILocation(line: {}, column: {}, scope: !{})",
+                    [
+                        fmt.n(line as i128).as_str(),
+                        fmt.n(col as i128).as_str(),
+                        fmt.n(scope as i128).as_str()
+                    ]
+                ).as_str())
+                self.dnodes.insert(key, n)
+            }
+        }
+        cx.dbg = ", !dbg !" + fmt.n(n as i128)
+    }
+
+    // ---- debug information: variables and their types ----
+
+    // A metadata node whose number was taken before it was written, so
+    // that its parts can refer to it (a struct holding a pointer to
+    // itself).
+    fn md_at(inout self, n: i64, node: str) {
+        self.meta.push_str(fmt.f("!{} = {}\n", [fmt.n(n as i128).as_str(), node]).as_str())
+    }
+
+    fn reserve(inout self, t: u32) -> i64 {
+        let n = self.nmeta
+        self.nmeta += 1
+        self.dtypes.insert(t, n)
+        n
+    }
+
+    // `!N`, or `null` for -1.
+    fn dref(n: i64) -> String {
+        if n < 0 { String.from("null") } else { "!" + fmt.n(n as i128) }
+    }
+
+    fn dbasic(inout self, name: str, bits: u64, encoding: str) -> i64 {
+        let key = "b" + name + ":" + encoding
+        match self.dnodes.get(key.clone()) {
+            Some(n) => return n
+            None => {}
+        }
+        let n = self.md(fmt.f(
+            "!DIBasicType(name: \"{}\", size: {}, encoding: {})",
+            [name, fmt.n(bits as i128).as_str(), encoding]
+        ).as_str())
+        self.dnodes.insert(key, n)
+        n
+    }
+
+    fn dpointer(inout self, tag: str, base: i64) -> i64 {
+        let bits = self.p.types.ptr_size * 8
+        self.md(fmt.f(
+            "!DIDerivedType(tag: {}, baseType: {}, size: {})",
+            [tag, Gen.dref(base).as_str(), fmt.n(bits as i128).as_str()]
+        ).as_str())
+    }
+
+    fn dmember(inout self, scope: i64, name: str, ty: i64, bits: u64, offset_bits: u64) -> i64 {
+        self.md(fmt.f(
+            "!DIDerivedType(tag: DW_TAG_member, name: \"{}\", scope: !{}, baseType: {}, size: {}, offset: {})",
+            [
+                name,
+                fmt.n(scope as i128).as_str(),
+                Gen.dref(ty).as_str(),
+                fmt.n(bits as i128).as_str(),
+                fmt.n(offset_bits as i128).as_str()
+            ]
+        ).as_str())
+    }
+
+    fn dlist(xs: Vec(i64)) -> String {
+        var s = String.from("!{")
+        for i, x in xs {
+            if i > 0 { s.push_str(", ") }
+            s.push_str(Gen.dref(x).as_str())
+        }
+        s.push('}')
+        s
+    }
+
+    // A struct of `fields` (name, type, byte offset), as node `n`.
+    fn dstruct(inout self, n: i64, name: str, bits: u64, fields: Vec((String, u32, u64))) {
+        var ms = Vec(i64).new()
+        for (fname, ft, off) in fields {
+            let fty = self.dtype(ft)
+            let fbits = self.size(ft) * 8
+            ms.push(self.dmember(n, fname.as_str(), fty, fbits, off * 8))
+        }
+        self.md_at(n, fmt.f(
+            "distinct !DICompositeType(tag: DW_TAG_structure_type, name: \"{}\", size: {}, elements: {})",
+            [name, fmt.n(bits as i128).as_str(), Gen.dlist(ms).as_str()]
+        ).as_str())
+    }
+
+    // The `DIType` of `t`, made once: -1 for a type without values.
+    fn dtype(inout self, t: u32) -> i64 {
+        match self.dtypes.get(t) {
+            Some(n) => return n
+            None => {}
+        }
+        let k = self.p.types.kind(t).clone()
+        let name = esc(self.p.types.show(t).as_str())
+        // LLVM debug sizes and field offsets count bits in a u64. Keep
+        // array bounds without an explicit bit size if it would overflow.
+        // An oversized record may also have unrepresentable offsets.
+        let size = self.size(t)
+        let bits = if size <= 0x1fff_ffff_ffff_ffff {
+            size * 8
+        } else {
+            match k {
+                Array(_, _) => 0 as u64
+                _ => {
+                    let n = self.md(fmt.f(
+                        "!DICompositeType(tag: DW_TAG_structure_type, name: \"{}\", flags: DIFlagFwdDecl)",
+                        [name.as_str()]
+                    ).as_str())
+                    self.dtypes.insert(t, n)
+                    return n
+                }
+            }
+        }
+        let n = match k {
+            Bool => self.dbasic("bool", 8, "DW_ATE_boolean")
+            WorldId(_) => self.dbasic("WorldId", 32, "DW_ATE_unsigned")
+            WorldArena(_, _, _) => self.dbasic("WorldArena", bits, "DW_ATE_unsigned")
+            Int(i) => self.dbasic(
+                name.as_str(),
+                i.bits as u64,
+                if i.bits == 8 && !i.signed {
+                    "DW_ATE_unsigned_char"
+                } else if i.signed {
+                    "DW_ATE_signed"
+                } else {
+                    "DW_ATE_unsigned"
+                }
+            )
+            Float(b) => self.dbasic(name.as_str(), b as u64, "DW_ATE_float")
+            Never | Type => -1
+            Ptr(x) => {
+                let base = self.dtype(x)
+                self.dpointer("DW_TAG_pointer_type", base)
+            }
+            Ref(x) | RefMut(x) => {
+                let base = self.dtype(x)
+                self.dpointer("DW_TAG_reference_type", base)
+            }
+            FnPtr(_) => self.dpointer("DW_TAG_pointer_type", -1)
+            Str | Slice(_) => {
+                let elem = match self.p.types.kind(t) {
+                    Slice(e) => e
+                    _ => types.U8
+                }
+                let n = self.reserve(t)
+                let base = self.dtype(elem)
+                let data = self.dpointer("DW_TAG_pointer_type", base)
+                let word = self.p.types.ptr_size * 8
+                let len = self.dbasic("i64", 64, "DW_ATE_signed")
+                var ms = Vec(i64).new()
+                ms.push(self.dmember(n, "data_ptr", data, word, 0))
+                ms.push(self.dmember(n, "length", len, 64, types.VIEW_LEN_OFFSET * 8))
+                self.md_at(n, fmt.f(
+                    "distinct !DICompositeType(tag: DW_TAG_structure_type, name: \"{}\", size: {}, elements: {})",
+                    [name.as_str(), fmt.n(bits as i128).as_str(), Gen.dlist(ms).as_str()]
+                ).as_str())
+                n
+            }
+            Closure(_) | Dyn(_) | DynFn(_) => {
+                let n = self.reserve(t)
+                let word = self.p.types.ptr_size * 8
+                let p = self.dpointer("DW_TAG_pointer_type", -1)
+                var ms = Vec(i64).new()
+                ms.push(self.dmember(n, "code", p, word, 0))
+                ms.push(self.dmember(n, "env", p, word, word))
+                self.md_at(n, fmt.f(
+                    "distinct !DICompositeType(tag: DW_TAG_structure_type, name: \"{}\", size: {}, elements: {})",
+                    [name.as_str(), fmt.n(bits as i128).as_str(), Gen.dlist(ms).as_str()]
+                ).as_str())
+                n
+            }
+            Array(e, count) => {
+                let base = self.dtype(e)
+                let range = self.md(fmt.f(
+                    "!DISubrange(count: {})",
+                    [fmt.n(count as i128).as_str()]
+                ).as_str())
+                self.md(fmt.f(
+                    "!DICompositeType(tag: DW_TAG_array_type, baseType: {}, size: {}, elements: !{!{}})",
+                    [
+                        Gen.dref(base).as_str(),
+                        fmt.n(bits as i128).as_str(),
+                        fmt.n(range as i128).as_str()
+                    ]
+                ).as_str())
+            }
+            Tuple(_) | Lambda(_, _, _) => {
+                let n = self.reserve(t)
+                let tys = self.p.types.field_tys(t)
+                let offs = self.p.types.field_offsets(t)
+                var fields = Vec((String, u32, u64)).new()
+                for i, ft in tys {
+                    fields.push(("__" + fmt.n(i as i128).as_str(), ft, offs[i]))
+                }
+                self.dstruct(n, name.as_str(), bits, fields)
+                n
+            }
+            Adt(a) => {
+                let body = self.p.types.adts[a as i64].body.clone()
+                match body {
+                    Struct(fs) => {
+                        let n = self.reserve(t)
+                        let offs = self.p.types.field_offsets(t)
+                        var fields = Vec((String, u32, u64)).new()
+                        for i, f in fs {
+                            fields.push((f.name.clone(), f.ty, offs[i]))
+                        }
+                        self.dstruct(n, name.as_str(), bits, fields)
+                        n
+                    }
+                    Enum(vs) => self.denum(t, name.as_str(), bits, vs)
+                    Pending => -1
+                }
+            }
+        }
+        self.dtypes.insert(t, n)
+        n
+    }
+
+    // An enum: its tag, and a variant part whose variants are structs of
+    // the enum's size with each field at its offset.
+    fn denum(inout self, t: u32, name: str, bits: u64, vs: Vec(types.VariantDef)) -> i64 {
+        if vs.len() == 0 {
+            return -1
+        }
+        let n = self.reserve(t)
+        let (_, el) = self.p.types.enum_layout(t)
+        let tag_bits = el.tag_bits as u64
+        let tag_ty = self.dbasic(
+            if tag_bits == 8 { "u8" } else { "u32" },
+            tag_bits,
+            "DW_ATE_unsigned"
+        )
+        let part = self.nmeta
+        self.nmeta += 1
+        let discr = self.md(fmt.f(
+            "!DIDerivedType(tag: DW_TAG_member, name: \"tag\", scope: !{}, baseType: !{}, size: {}, offset: 0, flags: DIFlagArtificial)",
+            [
+                fmt.n(n as i128).as_str(),
+                fmt.n(tag_ty as i128).as_str(),
+                fmt.n(tag_bits as i128).as_str()
+            ]
+        ).as_str())
+        var variants = Vec(i64).new()
+        for k, v in vs {
+            let vn = self.nmeta
+            self.nmeta += 1
+            var fields = Vec((String, u32, u64)).new()
+            for j, ft in v.fields {
+                fields.push(("__" + fmt.n(j as i128).as_str(), ft, el.fields[k][j]))
+            }
+            self.dstruct(vn, esc(v.name.as_str()).as_str(), bits, fields)
+            variants.push(self.md(fmt.f(
+                "!DIDerivedType(tag: DW_TAG_member, name: \"{}\", scope: !{}, baseType: !{}, size: {}, offset: 0, extraData: i{} {})",
+                [
+                    esc(v.name.as_str()).as_str(),
+                    fmt.n(part as i128).as_str(),
+                    fmt.n(vn as i128).as_str(),
+                    fmt.n(bits as i128).as_str(),
+                    fmt.n(tag_bits as i128).as_str(),
+                    fmt.n(k as i128).as_str()
+                ]
+            ).as_str()))
+        }
+        self.md_at(part, fmt.f(
+            "distinct !DICompositeType(tag: DW_TAG_variant_part, scope: !{}, size: {}, discriminator: !{}, elements: {})",
+            [
+                fmt.n(n as i128).as_str(),
+                fmt.n(bits as i128).as_str(),
+                fmt.n(discr as i128).as_str(),
+                Gen.dlist(variants).as_str()
+            ]
+        ).as_str())
+        self.md_at(n, fmt.f(
+            "distinct !DICompositeType(tag: DW_TAG_structure_type, name: \"{}\", size: {}, elements: !{!{}})",
+            [name, fmt.n(bits as i128).as_str(), fmt.n(part as i128).as_str()]
+        ).as_str())
+        n
+    }
+
+    // `#dbg_declare` records for the named locals and parameters, whose
+    // storage is `cx.locals`: written after the allocas, at the start.
+    fn declare_locals(inout self, inout cx: FnCx, body: ref mir.Body) {
+        if cx.scope < 0 { return }
+        // A lexical block for each variable's scope, from its declaration
+        // to the end of its block, so that a later `let x` hides an earlier
+        // one where it is in scope: by start, the outer first.
+        var spans = Vec((u32, u32)).new()
+        for l in body.locals {
+            if l.kind != mir.LocalKind.Var || l.name.is_none() { continue }
+            if l.span.file != cx.scope_file || l.scope_end <= l.span.lo { continue }
+            var seen = false
+            for (lo, hi) in spans {
+                if lo == l.span.lo && hi == l.scope_end { seen = true }
+            }
+            if !seen { spans.push((l.span.lo, l.scope_end)) }
+        }
+        sort_by(&spans, fn(a, b) {
+            if a.0 != b.0 { a.0 < b.0 } else { a.1 > b.1 }
+        })
+        for (lo, hi) in spans {
+            let parent = innermost(cx.blocks.as_slice(), lo, cx.scope)
+            let (line, col) = self.dbg.line_col(cx.scope_file, lo)
+            let file = self.dfile(cx.scope_file)
+            let n = self.md(fmt.f(
+                "distinct !DILexicalBlock(scope: !{}, file: !{}, line: {}, column: {})",
+                [
+                    fmt.n(parent as i128).as_str(),
+                    fmt.n(file as i128).as_str(),
+                    fmt.n(line as i128).as_str(),
+                    fmt.n(col as i128).as_str()
+                ]
+            ).as_str())
+            cx.blocks.push((lo, hi, n))
+        }
+        var arg = 0
+        for i, l in body.locals {
+            if l.kind == mir.LocalKind.Arg { arg += 1 }
+            let Some(name) = l.name else { continue }
+            if l.kind == mir.LocalKind.Ret || l.kind == mir.LocalKind.Temp { continue }
+            if name.len() == 0 || name.as_str().starts_with("$") { continue }
+            if l.span.file as i64 >= self.dbg.paths.len() { continue }
+            let ty = self.dtype(l.ty)
+            if ty < 0 { continue }
+            let (line, col) = self.dbg.line_col(l.span.file, l.span.lo)
+            let file = self.dfile(l.span.file)
+            let argno = if l.kind == mir.LocalKind.Arg {
+                ", arg: " + fmt.n(arg as i128).as_str()
+            } else {
+                String.new()
+            }
+            let scope = if l.kind == mir.LocalKind.Var && l.span.file == cx.scope_file {
+                innermost(cx.blocks.as_slice(), l.span.lo, cx.scope)
+            } else {
+                cx.scope
+            }
+            let v = self.md(fmt.f(
+                "!DILocalVariable(name: \"{}\"{}, scope: !{}, file: !{}, line: {}, type: !{})",
+                [
+                    esc(name.as_str()).as_str(),
+                    argno.as_str(),
+                    fmt.n(scope as i128).as_str(),
+                    fmt.n(file as i128).as_str(),
+                    fmt.n(line as i128).as_str(),
+                    fmt.n(ty as i128).as_str()
+                ]
+            ).as_str())
+            let loc = self.md(fmt.f(
+                "!DILocation(line: {}, column: {}, scope: !{})",
+                [
+                    fmt.n(line as i128).as_str(),
+                    fmt.n(col as i128).as_str(),
+                    fmt.n(scope as i128).as_str()
+                ]
+            ).as_str())
+            cx.body.push_str(fmt.f(
+                "    #dbg_declare(ptr {}, !{}, !DIExpression(), !{})\n",
+                [cx.locals[i].as_str(), fmt.n(v as i128).as_str(), fmt.n(loc as i128).as_str()]
+            ).as_str())
+        }
+    }
+
+    fn declare(inout self, name: str, decl: str) {
+        if !self.declared_names.contains(String.from(name)) {
+            self.declared_names.insert(String.from(name), true)
+            self.declared.push(String.from(decl))
+        }
+    }
+
+    // ---- C ABI ----
+
+    fn abi(self) -> cabi.Abi {
+        cabi.abi(self.p.target, self.p.profile)
+    }
+
+    fn c_result_ty(self, t: u32, mode: cabi.Mode, attrs: bool) -> String {
+        match mode {
+            Ignore | Indirect => String.from("void")
+            Scalar => if attrs { self.scalar_result(t) } else { self.scalar(t) }
+            Direct(ps) => {
+                if ps.len() == 1 { return ps[0].ty.clone() }
+                var tys = Vec(String).new()
+                for p in ps { tys.push(p.ty.clone()) }
+                "{ " + join(tys, ", ") + " }"
+            }
+        }
+    }
+
+    fn c_arg_tys(inout self, t: u32, mode: cabi.Mode, attrs: bool) -> Vec(String) {
+        var tys = Vec(String).new()
+        match mode {
+            Ignore => {}
+            Scalar => tys.push(if attrs { self.scalar_param(t) } else { self.scalar(t) })
+            Direct(ps) => for p in ps {
+                var ty = p.ty.clone()
+                match self.p.target {
+                    Aarch64 => if attrs && ty.as_str().starts_with("[") &&
+                        ty.as_str().ends_with("float]") { ty.push_str(" alignstack(8)") }
+                    _ => {}
+                }
+                tys.push(ty)
+            }
+            Indirect => {
+                var ty = String.from("ptr")
+                match self.abi() {
+                    SysV | Wasm32 => if attrs {
+                        let size = self.size(t)
+                        let align = self.align(t)
+                        ty = fmt.f(
+                            "ptr byval([{} x i8]) align {}",
+                            [
+                                fmt.n(size as i128).as_str(),
+                                fmt.n((if align < 8 && !self.p.target.wasm() {
+                                    8 as u64
+                                } else {
+                                    align
+                                }) as i128).as_str()
+                            ]
+                        )
+                    }
+                    _ => {}
+                }
+                tys.push(ty)
+            }
+        }
+        tys
+    }
+
+    fn c_sret(inout self, t: u32) -> String {
+        fmt.f(
+            "ptr noalias sret([{} x i8]) align {}",
+            [fmt.n(self.size(t) as i128).as_str(), fmt.n(self.align(t) as i128).as_str()]
+        )
+    }
+
+    fn c_alloca(inout self, inout cx: FnCx, size: u64, align: u64) -> String {
+        cx.alloca(size, align)
+    }
+
+    fn c_copy(inout self, inout cx: FnCx, dst: str, src: str, size: u64) {
+        if size == 0 { return }
+        cx.line(fmt.f(
+            "call void @llvm.memcpy.p0.p0.i64(ptr {}, ptr {}, i64 {}, i1 false)",
+            [dst, src, fmt.n(size as i128).as_str()]
+        ).as_str())
+    }
+
+    // AAPCS64 rounds argument slots up to eight bytes. Copy through a
+    // scratch slot for a coercion that extends beyond the source object.
+    fn c_load_part(inout self, inout cx: FnCx, ptr: str, size: u64, part: cabi.Part) -> String {
+        let at = self.gep(&cx, ptr, part.offset)
+        var src = at.clone()
+        if part.offset + part.size > size {
+            src = self.c_alloca(&cx, part.size, 16)
+            cx.line(fmt.f(
+                "store {} zeroinitializer, ptr {}, align 1",
+                [part.ty.as_str(), src.as_str()]
+            ).as_str())
+            self.c_copy(&cx, src.as_str(), at.as_str(), size - part.offset)
+        }
+        let v = cx.t()
+        cx.line(fmt.f(
+            "{} = load {}, ptr {}, align 1",
+            [v.as_str(), part.ty.as_str(), src.as_str()]
+        ).as_str())
+        v
+    }
+
+    fn c_store_part(inout self, inout cx: FnCx, ptr: str, size: u64, part: cabi.Part, value: str) {
+        let at = self.gep(&cx, ptr, part.offset)
+        if part.offset + part.size > size {
+            let src = self.c_alloca(&cx, part.size, 16)
+            cx.line(fmt.f(
+                "store {} {}, ptr {}, align 1",
+                [part.ty.as_str(), value, src.as_str()]
+            ).as_str())
+            self.c_copy(&cx, at.as_str(), src.as_str(), size - part.offset)
+        } else {
+            cx.line(fmt.f(
+                "store {} {}, ptr {}, align 1",
+                [part.ty.as_str(), value, at.as_str()]
+            ).as_str())
+        }
+    }
+
+    fn c_function(inout self, f: u32) {
+        let sig = self.p.fns[f as i64].sig.clone()
+        let plan = cabi.plan(&self.p.types, self.abi(), sig, sig.params)
+        let rty = self.c_result_ty(sig.ret, plan.ret, true)
+        var params = Vec(String).new()
+        let sret = cabi.indirect(plan.ret)
+        if sret { params.push(self.c_sret(sig.ret)) }
+        for i, t in sig.params {
+            for ty in self.c_arg_tys(t, plan.args[i], true) { params.push(ty.clone()) }
+        }
+        let symbol = self.p.fns[f as i64].symbol.clone()
+        if self.p.fns[f as i64].body.is_none() {
+            if sig.variadic { params.push(String.from("...")) }
+            let attrs = if self.p.target.wasm() { wasm.import_attributes(symbol.as_str()) }
+            else { String.new() }
+            self.declare(
+                symbol.as_str(),
+                fmt.f(
+                    "declare {} {}({}){}",
+                    [
+                        rty.as_str(),
+                        sym(symbol.as_str()).as_str(),
+                        join(params, ", ").as_str(),
+                        attrs.as_str()
+                    ]
+                ).as_str()
+            )
+            return
+        }
+        var names = Vec(String).new()
+        for i, ty in params { names.push(ty.as_str() + " %p" + fmt.n(i as i128).as_str()) }
+        let linkage = if is_internal(self.p.fns[f as i64].linkage) { "internal " } else { "" }
+        var attrs = String.from(if sig.ret == types.NEVER { " cold noreturn" } else { "" })
+        if self.p.target.wasm() {
+            match self.p.fns[f as i64].linkage {
+                Export => attrs.push_str(
+                    (" \"wasm-export-name\"=\"" + symbol.as_str() + "\"").as_str()
+                )
+                _ => {}
+            }
+        }
+        var cx = FnCx.new(0)
+        let dbg = self.debug_function(&cx, f)
+        let first_loc = mem.replace(&cx.dbg, String.new())
+        self.out.push_str(fmt.f(
+            "define {}{} {}({}){}{} {\nentry:\n",
+            [
+                linkage,
+                rty.as_str(),
+                sym(symbol.as_str()).as_str(),
+                join(names, ", ").as_str(),
+                attrs.as_str(),
+                dbg.as_str()
+            ]
+        ).as_str())
+        let body = mem.replace(&self.p.fns[f as i64].body, None).unwrap()
+        if sret { cx.sret = Some(String.from("%p0")) }
+        for i, local in body.locals {
+            if i == 0 && sret { cx.locals.push(String.from("%p0")) }
+            else {
+                let size = self.size(local.ty)
+                let align = self.align(local.ty)
+                let p = self.c_alloca(&cx, size, align)
+                cx.locals.push(p)
+            }
+        }
+        var pi: i64 = if sret { 1 } else { 0 }
+        for i, t in sig.params {
+            let dst = cx.locals[i + 1].clone()
+            match plan.args[i] {
+                Ignore => {}
+                Scalar => {
+                    let pa = "%p" + fmt.n(pi as i128)
+                    self.store_scalar(&cx, t, pa.as_str(), dst.as_str())
+                    pi += 1
+                }
+                Indirect => {
+                    let pa = "%p" + fmt.n(pi as i128)
+                    let size = self.size(t)
+                    self.c_copy(&cx, dst.as_str(), pa.as_str(), size)
+                    pi += 1
+                }
+                Direct(ps) => {
+                    let size = self.size(t)
+                    for part in ps {
+                        let pa = "%p" + fmt.n(pi as i128)
+                        self.c_store_part(&cx, dst.as_str(), size, part, pa.as_str())
+                        pi += 1
+                    }
+                }
+            }
+        }
+        self.declare_locals(&cx, body)
+        cx.dbg = first_loc
+        cx.line("br label %bb0")
+        for bi, b in body.blocks {
+            cx.block(("bb" + fmt.n(bi as i128)).as_str())
+            for s in b.stmts {
+                match s {
+                    Assign(_, _, span) | Drop(_, span) => self.locate(&cx, span)
+                    _ => {}
+                }
+                self.stmt(&cx, body, s)
+            }
+            match b.term {
+                Call(_, _, _, _, span) | Assert(_, _, _, span) => self.locate(&cx, span)
+                _ => {}
+            }
+            self.term(&cx, f, body, b.term)
+        }
+        self.out.push_str(cx.allocas.as_str())
+        self.out.push_str(cx.body.as_str())
+        self.out.push_str("}\n\n")
+        self.p.fns[f as i64].body = Some(body)
+    }
+
+    fn c_return(inout self, inout cx: FnCx, f: u32) {
+        let sig = self.p.fns[f as i64].sig.clone()
+        let plan = cabi.plan(&self.p.types, self.abi(), sig, Vec(u32).new())
+        let ptr = cx.locals[0].clone()
+        let ty = self.c_result_ty(sig.ret, plan.ret, false)
+        match plan.ret {
+            Ignore | Indirect => cx.line("ret void")
+            Scalar => {
+                let v = self.load_scalar(&cx, sig.ret, ptr.as_str())
+                cx.line(fmt.f("ret {} {}", [ty.as_str(), v.as_str()]).as_str())
+            }
+            Direct(ps) => {
+                let size = self.size(sig.ret)
+                var value = String.from("poison")
+                for i, part in ps {
+                    let v = self.c_load_part(&cx, ptr.as_str(), size, part)
+                    if ps.len() == 1 { value = v }
+                    else {
+                        let next = cx.t()
+                        cx.line(fmt.f(
+                            "{} = insertvalue {} {}, {} {}, {}",
+                            [
+                                next.as_str(),
+                                ty.as_str(),
+                                value.as_str(),
+                                part.ty.as_str(),
+                                v.as_str(),
+                                fmt.n(i as i128).as_str()
+                            ]
+                        ).as_str())
+                        value = next
+                    }
+                }
+                cx.line(fmt.f("ret {} {}", [ty.as_str(), value.as_str()]).as_str())
+            }
+        }
+    }
+
+    fn c_call(
+        inout self,
+        inout cx: FnCx,
+        body: Body,
+        sig: types.Sig,
+        target: str,
+        args: Vec(Operand),
+        dst: str
+    ) {
+        var actual = Vec(u32).new()
+        for i, o in args { actual.push(
+            if i < sig.params.len() { sig.params[i] } else { self.operand_ty(body, o) }
+        ) }
+        let plan = cabi.plan(&self.p.types, self.abi(), sig, actual)
+        var values = Vec(String).new()
+        var fixed = Vec(String).new()
+        if cabi.indirect(plan.ret) {
+            values.push(self.c_sret(sig.ret) + " " + dst)
+            fixed.push(String.from("ptr"))
+        }
+        for i, o in args {
+            let t = actual[i]
+            let mode = plan.args[i]
+            let tys = self.c_arg_tys(t, mode, true)
+            if i < sig.params.len() {
+                for ty in self.c_arg_tys(t, mode, false) { fixed.push(ty.clone()) }
+            }
+            let v = self.operand(&cx, body, o)
+            match mode {
+                Ignore => {}
+                Scalar => {
+                    let x = self.imm(&cx, v, t)
+                    values.push(tys[0].as_str() + " " + x.as_str())
+                }
+                _ => {
+                    let size = self.size(t)
+                    let align = self.align(t)
+                    // AAPCS64's and Win64's indirect storage belongs to the callee.
+                    // SysV byval also promises at least eight-byte source
+                    // alignment, even for a naturally byte-aligned struct.
+                    let copy = cabi.indirect(mode) &&
+                        match self.abi() { SysV => align < 8, Wasm32 => false, _ => true }
+                    let slot_align = if copy && align < 8 { 8 as u64 } else { align }
+                    var ptr: Option(String) = if copy { None } else { mem_of(v) }
+                    if ptr.is_none() {
+                        let p = self.c_alloca(&cx, size, slot_align)
+                        self.store(&cx, t, v, p.as_str())
+                        ptr = Some(p)
+                    }
+                    let ptr = ptr.unwrap()
+                    match mode {
+                        Indirect => values.push(tys[0].as_str() + " " + ptr.as_str())
+                        Direct(ps) => for j, part in ps {
+                            let x = self.c_load_part(&cx, ptr.as_str(), size, part)
+                            values.push(tys[j].as_str() + " " + x.as_str())
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        let rty = self.c_result_ty(sig.ret, plan.ret, true)
+        var fnty = rty.clone()
+        if sig.variadic {
+            fixed.push(String.from("..."))
+            fnty = rty.as_str() + " (" + join(fixed, ", ").as_str() + ")"
+        }
+        let r = cx.t()
+        let call = fmt.f("call {} {}({})", [fnty.as_str(), target, join(values, ", ").as_str()])
+        if rty == "void" { cx.line(call.as_str()) }
+        else {
+            cx.line((r.as_str() + " = " + call.as_str()).as_str())
+            match plan.ret {
+                Scalar => self.store_scalar(&cx, sig.ret, r.as_str(), dst)
+                Direct(ps) => {
+                    let ty = self.c_result_ty(sig.ret, plan.ret, false)
+                    let size = self.size(sig.ret)
+                    for i, part in ps {
+                        var value = r.clone()
+                        if ps.len() > 1 {
+                            value = cx.t()
+                            cx.line(fmt.f(
+                                "{} = extractvalue {} {}, {}",
+                                [value.as_str(), ty.as_str(), r.as_str(), fmt.n(i as i128).as_str()]
+                            ).as_str())
+                        }
+                        self.c_store_part(&cx, dst, size, part, value.as_str())
+                    }
+                }
+                _ => {}
+            }
+        }
+        if sig.ret == types.NEVER {
+            cx.line("unreachable")
+            let id = cx.id()
+            cx.block((id.as_str() + ".dead").as_str())
+        }
+    }
+
+    // ---- signatures ----
+
+    // The LLVM parameter list and return type of a function.
+    fn signature(inout self, f: u32) -> (String, Vec(String), bool) {
+        let sig = self.p.fns[f as i64].sig.clone()
+        let pass = self.p.fns[f as i64].pass.clone()
+        let ret = sig.ret
+        var params = Vec(String).new()
+        var sret = false
+        var rty = String.from("void")
+        if ret == types.NEVER || self.is_zst(ret) {
+            rty = String.from("void")
+        } else if self.is_scalar(ret) {
+            rty = self.scalar_result(ret)
+        } else {
+            sret = true
+            let s = fmt.n(self.size(ret) as i128)
+            let a = fmt.n(self.align(ret) as i128)
+            params.push(fmt.f(
+                "ptr noalias sret([{} x i8]) align {} dereferenceable({})",
+                [s.as_str(), a.as_str(), s.as_str()]
+            ))
+        }
+        for i, t in sig.params {
+            let pp = if i < pass.len() { pass[i] } else { ParamPass.Value }
+            params.push(self.param_ty(t, pp))
+        }
+        (rty, params, sret)
+    }
+
+    fn param_ty(inout self, t: u32, pass: ParamPass) -> String {
+        if !self.is_scalar(t) {
+            // Aggregates (and values without bytes) go by pointer.
+            return String.from("ptr")
+        }
+        var s = self.scalar_param(t)
+        if is_borrow(pass) {
+            let inner = self.p.types.pointee(t).unwrap()
+            let size = self.size(inner)
+            let align = self.align(inner)
+            // Memory changed behind a shared borrow is neither.
+            if self.p.types.is_interior(inner) {
+                return String.from("ptr")
+            }
+            let ro = match self.p.types.kind(t) {
+                Ref(_) => " readonly"
+                _ => ""
+            }
+            var deref = String.new()
+            if size > 0 {
+                deref = fmt.f(" dereferenceable({})", [fmt.n(size as i128).as_str()])
+            }
+            s = fmt.f(
+                "ptr noalias{} align {}{}",
+                [ro, fmt.n(align as i128).as_str(), deref.as_str()]
+            )
+        }
+        s
+    }
+
+    // ---- functions ----
+
+    fn function(inout self, f: u32) {
+        if self.p.fns[f as i64].sig.c_abi { self.c_function(f); return }
+        let (rty, params, sret) = self.signature(f)
+        let symbol = self.p.fns[f as i64].symbol.clone()
+        if self.p.fns[f as i64].body.is_none() {
+            // An extern declaration.
+            var ps = params.clone()
+            if self.p.fns[f as i64].variadic {
+                ps.push(String.from("..."))
+            }
+            self.declare(
+                symbol.as_str(),
+                fmt.f(
+                    "declare {} {}({})",
+                    [rty.as_str(), sym(symbol.as_str()).as_str(), join(ps, ", ").as_str()]
+                ).as_str()
+            )
+            return
+        }
+        // The body is taken out while the function is written, which reads
+        // the rest of the program and adds types.
+        let body = mem.replace(&self.p.fns[f as i64].body, None).unwrap()
+        let pass = self.p.fns[f as i64].pass.clone()
+        let linkage = if is_internal(self.p.fns[f as i64].linkage) { "internal " } else { "" }
+        // A function that never returns is a way out of the program (a
+        // panic): keep it out of the hot path.
+        let attrs = if self.p.fns[f as i64].sig.ret == types.NEVER { " cold noreturn" } else { "" }
+        var cx = FnCx.new(0)
+        let dbg = self.debug_function(&cx, f)
+        // The allocas and the stores of the arguments have no location, so
+        // that a debugger's breakpoint on the function stops after them,
+        // where the arguments have their values.
+        let first_loc = mem.replace(&cx.dbg, String.new())
+        var names = Vec(String).new()
+        if sret {
+            names.push(String.from("ptr %sret"))
+            cx.sret = Some(String.from("%sret"))
+        }
+        var pi = 0
+        for k, p in params {
+            if sret && k == 0 {
+                continue
+            }
+            names.push(fmt.f("{} %p{}", [p.as_str(), fmt.n(pi as i128).as_str()]))
+            pi += 1
+        }
+        self.out.push_str(fmt.f(
+            "define {}{} {}({}){}{} {\n",
+            [
+                linkage,
+                rty.as_str(),
+                sym(symbol.as_str()).as_str(),
+                join(names, ", ").as_str(),
+                attrs,
+                dbg.as_str()
+            ]
+        ).as_str())
+        self.out.push_str("entry:\n")
+        // Allocas.
+        for i, l in body.locals {
+            let t = l.ty
+            if i == 0 && sret {
+                cx.locals.push(String.from("%sret"))
+                continue
+            }
+            let is_arg = l.kind == mir.LocalKind.Arg
+            let arg_idx = i - 1
+            if is_arg && !self.is_scalar(t) && arg_idx >= 0 && arg_idx < pass.len() &&
+                pass[arg_idx] == ParamPass.Owned {
+                cx.locals.push("%p" + fmt.n(arg_idx as i128))
+                continue
+            }
+            var size = self.size(t)
+            if size == 0 {
+                size = 1
+            }
+            let align = self.align(t)
+            let name = "%l" + fmt.n(i as i128)
+            cx.line(fmt.f(
+                "{} = alloca [{} x i8], align {}",
+                [name.as_str(), fmt.n(size as i128).as_str(), fmt.n(align as i128).as_str()]
+            ).as_str())
+            cx.locals.push(name)
+        }
+        // Store incoming arguments.
+        for i, l in body.locals {
+            if l.kind != mir.LocalKind.Arg {
+                continue
+            }
+            let arg_idx = i - 1
+            let t = l.ty
+            let pa = "%p" + fmt.n(arg_idx as i128)
+            if self.is_scalar(t) {
+                let dst = cx.locals[i].clone()
+                self.store_scalar(&cx, t, pa.as_str(), dst.as_str())
+            } else {
+                let owned = arg_idx < pass.len() && pass[arg_idx] == ParamPass.Owned
+                if !owned && !self.is_zst(t) {
+                    let s = fmt.n(self.size(t) as i128)
+                    let a = fmt.n(self.align(t) as i128)
+                    let dst = cx.locals[i].clone()
+                    cx.line(fmt.f(
+                        "call void @llvm.memcpy.p0.p0.i64(ptr align {} {}, ptr align {} {}, i64 {}, i1 false)",
+                        [a.as_str(), dst.as_str(), a.as_str(), pa.as_str(), s.as_str()]
+                    ).as_str())
+                }
+            }
+        }
+        self.declare_locals(&cx, body)
+        cx.dbg = first_loc
+        cx.line("br label %bb0")
+        for bi, b in body.blocks {
+            cx.block(("bb" + fmt.n(bi as i128)).as_str())
+            for s in b.stmts {
+                match s {
+                    Assign(_, _, span) | Drop(_, span) => self.locate(&cx, span)
+                    _ => {}
+                }
+                self.stmt(&cx, body, s)
+            }
+            match b.term {
+                Call(_, _, _, _, span) | Assert(_, _, _, span) => self.locate(&cx, span)
+                _ => {}
+            }
+            self.term(&cx, f, body, b.term)
+        }
+        self.out.push_str(cx.allocas.as_str())
+        self.out.push_str(cx.body.as_str())
+        self.out.push_str("}\n\n")
+        self.p.fns[f as i64].body = Some(body)
+    }
+
+    fn store_scalar(inout self, inout cx: FnCx, t: u32, v: str, ptr: str) {
+        if t == types.BOOL {
+            let z = cx.t()
+            cx.line(fmt.f("{} = zext i1 {} to i8", [z.as_str(), v]).as_str())
+            cx.line(fmt.f("store i8 {}, ptr {}", [z.as_str(), ptr]).as_str())
+        } else {
+            let lt = self.scalar(t)
+            cx.line(fmt.f("store {} {}, ptr {}", [lt.as_str(), v, ptr]).as_str())
+        }
+    }
+
+    fn load_scalar(inout self, inout cx: FnCx, t: u32, ptr: str) -> String {
+        if t == types.BOOL {
+            let b = cx.t()
+            cx.line(fmt.f("{} = load i8, ptr {}", [b.as_str(), ptr]).as_str())
+            // A bool's byte is 0 or 1 (docs/language/unsafe.md): `nuw`
+            // lets LLVM use the byte where it widens the bool again,
+            // without masking it.
+            let r = cx.t()
+            cx.line(fmt.f("{} = trunc nuw i8 {} to i1", [r.as_str(), b.as_str()]).as_str())
+            r
+        } else {
+            let lt = self.scalar(t)
+            let r = cx.t()
+            cx.line(fmt.f("{} = load {}, ptr {}", [r.as_str(), lt.as_str(), ptr]).as_str())
+            r
+        }
+    }
+
+    fn gep(inout self, inout cx: FnCx, ptr: str, off: u64) -> String {
+        if off == 0 {
+            return String.from(ptr)
+        }
+        let r = cx.t()
+        cx.line(fmt.f(
+            "{} = getelementptr inbounds i8, ptr {}, i64 {}",
+            [r.as_str(), ptr, fmt.n(off as i128).as_str()]
+        ).as_str())
+        r
+    }
+
+    // The type of field `i` of a value of type `t` (not a variant's).
+    fn field_ty(inout self, t: u32, i: u32) -> u32 {
+        match self.p.types.kind(t).clone() {
+            Slice(e) => if i == 0 { self.p.types.ptr(e) } else { types.I64 }
+            Str => if i == 0 { self.p.types.ptr(types.U8) } else { types.I64 }
+            Closure(_) => self.p.types.ptr(types.U8)
+            _ => self.p.types.field_tys(t)[i as i64]
+        }
+    }
+
+    fn variant_field_ty(self, t: u32, v: u32, i: u32) -> u32 {
+        self.p.types.variants(t).unwrap()[v as i64].fields[i as i64]
+    }
+
+    // The address of a place, and its type.
+    fn place(inout self, inout cx: FnCx, body: Body, p: Place) -> (String, u32) {
+        var ptr = cx.locals[p.local as i64].clone()
+        var t = body.locals[p.local as i64].ty
+        var variant: Option(u32) = None
+        for pr in p.proj {
+            match pr {
+                Deref => {
+                    let r = cx.t()
+                    cx.line(fmt.f("{} = load ptr, ptr {}", [r.as_str(), ptr.as_str()]).as_str())
+                    ptr = r
+                    t = self.p.types.pointee(t).unwrap()
+                }
+                Variant(v) => variant = Some(v)
+                Field(i) => {
+                    match variant {
+                        Some(v) => {
+                            variant = None
+                            let (_, el) = self.p.types.enum_layout(t)
+                            let off = el.fields[v as i64][i as i64]
+                            let ft = self.variant_field_ty(t, v, i)
+                            ptr = self.gep(&cx, ptr.as_str(), off)
+                            t = ft
+                        }
+                        None => {
+                            let offs = self.p.types.field_offsets(t)
+                            let off = offs[i as i64]
+                            let ft = self.field_ty(t, i)
+                            ptr = self.gep(&cx, ptr.as_str(), off)
+                            t = ft
+                        }
+                    }
+                }
+                WorldBuffer => t = self.p.types.world_storage(t)
+                WorldElem(l) => {
+                    let e = self.p.types.world_element(t)
+                    let data = cx.t()
+                    cx.line(fmt.f("{} = load ptr, ptr {}", [data.as_str(), ptr.as_str()]).as_str())
+                    let id_place = cx.locals[l as i64].clone()
+                    let id = self.load_scalar(&cx, body.locals[l as i64].ty, id_place.as_str())
+                    let index = cx.t()
+                    cx.line(fmt.f(
+                        "{} = zext i32 {} to i64",
+                        [index.as_str(), id.as_str()]
+                    ).as_str())
+                    let stride = self.size(e)
+                    if stride != 0 {
+                        let off = cx.t()
+                        cx.line(fmt.f("{} = mul i64 {}, {}", [
+                            off.as_str(), index.as_str(), fmt.n(stride as i128).as_str()
+                        ]).as_str())
+                        let next = cx.t()
+                        cx.line(fmt.f("{} = getelementptr inbounds i8, ptr {}, i64 {}", [
+                            next.as_str(), data.as_str(), off.as_str()
+                        ]).as_str())
+                        ptr = next
+                    } else {
+                        ptr = data
+                    }
+                    t = e
+                }
+                Index(l) => {
+                    let e = match self.p.types.kind(t) {
+                        Array(e, _) => e
+                        _ => panic("index of non-array")
+                    }
+                    let es = self.size(e)
+                    let ip = cx.locals[l as i64].clone()
+                    let it = body.locals[l as i64].ty
+                    let iv = self.load_scalar(&cx, it, ip.as_str())
+                    let iv64 = self.widen_i64(&cx, iv.as_str(), it)
+                    let off = cx.t()
+                    cx.line(fmt.f(
+                        "{} = mul i64 {}, {}",
+                        [off.as_str(), iv64.as_str(), fmt.n(es as i128).as_str()]
+                    ).as_str())
+                    let r = cx.t()
+                    cx.line(fmt.f(
+                        "{} = getelementptr inbounds i8, ptr {}, i64 {}",
+                        [r.as_str(), ptr.as_str(), off.as_str()]
+                    ).as_str())
+                    ptr = r
+                    t = e
+                }
+            }
+        }
+        (ptr, t)
+    }
+
+    fn widen_i64(inout self, inout cx: FnCx, v: str, t: u32) -> String {
+        let Some(i) = self.p.types.int(t) else { return String.from(v) }
+        if i.bits == 64 {
+            return String.from(v)
+        }
+        let r = cx.t()
+        cx.line(fmt.f(
+            "{} = {} i{} {} to i64",
+            [r.as_str(), if i.signed { "sext" } else { "zext" }, fmt.n(i.bits as i128).as_str(), v]
+        ).as_str())
+        r
+    }
+
+    fn operand_ty(inout self, body: Body, o: Operand) -> u32 {
+        match o {
+            Copy(p) => self.place_ty(body, p)
+            Move(p) => self.place_ty(body, p)
+            Const(c) => match c {
+                Int(_, t) => t
+                Float(_, t) => t
+                Zst(t) => t
+                Null(t) => t
+                Zeroed(t) => t
+                Bytes(_, t) => t
+                Slice(_, _, t) => t
+                Vtable(_) => types.BYTES
+                Static(_, t) => t
+                Bool(_) => types.BOOL
+                Str(_) => types.STR
+                Fn(f) => {
+                    let sig = self.p.fns[f as i64].sig.clone()
+                    self.p.types.intern(TyKind.FnPtr(sig))
+                }
+            }
+        }
+    }
+
+    fn place_ty(inout self, body: Body, p: Place) -> u32 {
+        var t = body.locals[p.local as i64].ty
+        var variant: Option(u32) = None
+        for pr in p.proj {
+            match pr {
+                Deref => t = self.p.types.pointee(t).unwrap()
+                Variant(v) => variant = Some(v)
+                Field(i) => match variant {
+                    Some(v) => {
+                        variant = None
+                        t = self.variant_field_ty(t, v, i)
+                    }
+                    None => t = self.field_ty(t, i)
+                }
+                WorldElem(_) => t = self.p.types.world_element(t)
+                WorldBuffer => t = self.p.types.world_storage(t)
+                Index(_) => match self.p.types.kind(t) {
+                    Array(e, _) => t = e
+                    _ => panic("index of non-array")
+                }
+            }
+        }
+        t
+    }
+
+    // The two erasure companions refer to the same slice of bucket offsets.
+    fn slice_global(inout self, b: Vec(u8), len: i64) -> (i64, bool) {
+        let bs = b.as_slice()
+        let bytes = unsafe { make_str(bs.ptr, bs.len) }
+        let key = (bytes.to_string(), len)
+        match self.slices.get(key) {
+            Some(id) => return (id, false)
+            None => {}
+        }
+        let id = self.nstr
+        self.nstr += 1
+        self.slices.insert(key, id)
+        self.globals.push_str(fmt.f(
+            "@.bytes.{} = private unnamed_addr constant [{} x i8] c\"{}\", align 16\n",
+            [fmt.n(id as i128).as_str(), fmt.n(b.len() as i128).as_str(), esc(bytes).as_str()]
+        ).as_str())
+        (id, true)
+    }
+
+    fn str_global(inout self, s: str) -> (String, i64) {
+        match self.strs.get(String.from(s)) {
+            Some(n) => return ("@.str." + fmt.n(n as i128), s.len)
+            None => {}
+        }
+        let n = self.nstr
+        self.nstr += 1
+        let ns = fmt.n(n as i128)
+        // A zero after the bytes, so that a literal is also a C string.
+        self.globals.push_str(fmt.f(
+            "@.str.{} = private unnamed_addr constant [{} x i8] c\"{}\\00\", align 1\n",
+            [ns.as_str(), fmt.n((s.len + 1) as i128).as_str(), esc(s).as_str()]
+        ).as_str())
+        self.globals.push_str(fmt.f(
+            "@.strv.{} = private unnamed_addr constant { ptr, i64 } { ptr @.str.{}, i64 {} }, align 8\n",
+            [ns.as_str(), ns.as_str(), fmt.n(s.len as i128).as_str()]
+        ).as_str())
+        self.strs.insert(String.from(s), n)
+        ("@.str." + ns.as_str(), s.len)
+    }
+
+    fn operand(inout self, inout cx: FnCx, body: Body, o: Operand) -> V {
+        let p = match o {
+            Copy(p) => p.clone()
+            Move(p) => p.clone()
+            Const(c) => return self.constant(c)
+        }
+        let (ptr, t) = self.place(&cx, body, p)
+        if self.is_zst(t) {
+            V.Zst
+        } else if self.is_scalar(t) {
+            V.Imm(self.load_scalar(&cx, t, ptr.as_str()))
+        } else {
+            V.Mem(ptr)
+        }
+    }
+
+    fn constant(inout self, c: Const) -> V {
+        match c {
+            Int(v, _) => V.Imm(fmt.n(v))
+            Float(f, t) => {
+                // LLVM wants a double's bits in hex, also for floats.
+                var x = f
+                if t == types.F32 {
+                    x = (f as f32) as f64
+                }
+                let bits = unsafe { read(&x as *u64) }
+                var s = String.from("0x")
+                push_hex(&s, bits, 16)
+                V.Imm(s)
+            }
+            Bool(b) => V.Imm(String.from(if b { "true" } else { "false" }))
+            Zst(_) => V.Zst
+            Str(s) => {
+                self.str_global(s.as_str())
+                let n = match self.strs.get(s.clone()) {
+                    Some(n) => n
+                    None => 0
+                }
+                V.Mem("@.strv." + fmt.n(n as i128))
+            }
+            Fn(f) => V.Imm(sym(self.p.fns[f as i64].symbol.as_str()))
+            Null(_) => V.Imm(String.from("null"))
+            Zeroed(t) => {
+                if self.is_scalar(t) {
+                    V.Imm(String.from(match self.p.types.kind(t) {
+                        Float(_) => "0.0"
+                        Bool => "false"
+                        Int(_) => "0"
+                        _ => "null"
+                    }))
+                } else {
+                    V.Zero
+                }
+            }
+            Static(i, _) => V.Imm(sym(self.p.statics[i as i64].symbol.as_str()))
+            Bytes(b, _) => {
+                let n = fmt.n(self.nstr as i128)
+                self.nstr += 1
+                let bs = b.as_slice()
+                let s = unsafe { make_str(bs.ptr, bs.len) }
+                self.globals.push_str(fmt.f(
+                    "@.bytes.{} = private unnamed_addr constant [{} x i8] c\"{}\", align 16\n",
+                    [n.as_str(), fmt.n(b.len() as i128).as_str(), esc(s).as_str()]
+                ).as_str())
+                V.Mem("@.bytes." + n.as_str())
+            }
+            Slice(b, len, _) => {
+                let (id, fresh) = self.slice_global(b, len)
+                if fresh {
+                    let n = fmt.n(id as i128)
+                    self.globals.push_str(fmt.f(
+                        "@.slice.{} = private unnamed_addr constant { ptr, i64 } { ptr @.bytes.{}, i64 {} }, align 8\n",
+                        [n.as_str(), n.as_str(), fmt.n(len as i128).as_str()]
+                    ).as_str())
+                }
+                V.Mem("@.slice." + fmt.n(id as i128))
+            }
+            Vtable(fs) => {
+                var key = String.new()
+                for f in fs {
+                    f.show(&key)
+                    key.push(',')
+                }
+                match self.vtables.get(key.clone()) {
+                    Some(g) => return V.Imm(g.clone())
+                    None => {}
+                }
+                let g = "@.vtable." + fmt.n(self.vtables.len() as i128).as_str()
+                var items = String.new()
+                for i, f in fs {
+                    if i > 0 {
+                        items.push_str(", ")
+                    }
+                    items.push_str("ptr ")
+                    items.push_str(sym(self.p.fns[f as i64].symbol.as_str()).as_str())
+                }
+                self.globals.push_str(fmt.f(
+                    "{} = private unnamed_addr constant [{} x ptr] [{}], align 8\n",
+                    [g.as_str(), fmt.n(fs.len() as i128).as_str(), items.as_str()]
+                ).as_str())
+                self.vtables.insert(key, g.clone())
+                V.Imm(g)
+            }
+        }
+    }
+
+    // Stores a value into memory of type t.
+    fn store(inout self, inout cx: FnCx, t: u32, sink v: V, dst: str) {
+        match v {
+            Zst => {}
+            Imm(x) => self.store_scalar(&cx, t, x.as_str(), dst)
+            Mem(src) => {
+                if src == dst {
+                    return
+                }
+                let s = fmt.n(self.size(t) as i128)
+                let a = fmt.n(self.align(t) as i128)
+                cx.line(fmt.f(
+                    "call void @llvm.memcpy.p0.p0.i64(ptr align {} {}, ptr align {} {}, i64 {}, i1 false)",
+                    [a.as_str(), dst, a.as_str(), src.as_str(), s.as_str()]
+                ).as_str())
+            }
+            Zero => {
+                let s = fmt.n(self.size(t) as i128)
+                let a = fmt.n(self.align(t) as i128)
+                cx.line(fmt.f(
+                    "call void @llvm.memset.p0.i64(ptr align {} {}, i8 0, i64 {}, i1 false)",
+                    [a.as_str(), dst, s.as_str()]
+                ).as_str())
+            }
+        }
+    }
+
+    fn imm(inout self, inout cx: FnCx, sink v: V, t: u32) -> String {
+        match v {
+            Imm(x) => x.clone()
+            Mem(p) => self.load_scalar(&cx, t, p.as_str())
+            Zero => String.from("0")
+            Zst => String.from("undef")
+        }
+    }
+
+    fn panic_msg(inout self, inout cx: FnCx, msg: str) {
+        let (g, n) = self.str_global(msg)
+        cx.line(fmt.f(
+            "call void @jihoo.panic(ptr {}, i64 {})",
+            [g.as_str(), fmt.n(n as i128).as_str()]
+        ).as_str())
+        cx.line("unreachable")
+    }
+
+    fn stmt(inout self, inout cx: FnCx, body: Body, s: Stmt) {
+        match s {
+            Assign(p, r, _) => self.assign(&cx, body, p, r)
+            Drop(p, _) => {
+                let (ptr, t) = self.place(&cx, body, p)
+                self.call_drop(&cx, t, ptr.as_str())
+            }
+            _ => {}
+        }
+    }
+
+    fn call_drop(inout self, inout cx: FnCx, t: u32, ptr: str) {
+        if !self.p.types.needs_drop(t) {
+            return
+        }
+        let g = self.glue_name(t)
+        cx.line(fmt.f("call void {}(ptr {})", [g.as_str(), ptr]).as_str())
+    }
+
+    fn glue_name(inout self, t: u32) -> String {
+        match self.drop_glue.get(t) {
+            Some(g) => return g.clone()
+            None => {}
+        }
+        let g = fmt.f("@\"drop.{}\"", [fmt.n(self.drop_glue.len() as i128).as_str()])
+        self.drop_glue.insert(t, g.clone())
+        self.glue_todo.push(t)
+        g
+    }
+
+    // A function that drops a value of type t at a pointer: the user's
+    // `drop`, then the parts.
+    fn glue(inout self, t: u32) {
+        let g = self.glue_name(t)
+        var cx = FnCx.new(0)
+        // The user's `Drop` impl (the program owns them; Rust copies them).
+        match self.p.drop_impls.get(t) {
+            Some(f) => {
+                let s = sym(self.p.fns[f as i64].symbol.as_str())
+                cx.line(fmt.f("call void {}(ptr %p)", [s.as_str()]).as_str())
+            }
+            None => {}
+        }
+        match self.p.types.kind(t).clone() {
+            // The table's first function drops the value and frees it.
+            Dyn(_) | DynFn(_) => {
+                cx.line("%data = load ptr, ptr %p")
+                cx.line(fmt.f("%vtp = getelementptr inbounds i8, ptr %p, i64 {}",
+                    [fmt.n(self.p.types.ptr_size as i128).as_str()]).as_str())
+                cx.line("%vt = load ptr, ptr %vtp")
+                cx.line("%destroy = load ptr, ptr %vt")
+                cx.line("call void %destroy(ptr %data)")
+            }
+            Tuple(ts) => {
+                let offs = self.p.types.field_offsets(t)
+                for i, ft in ts {
+                    let p = self.gep(&cx, "%p", offs[i])
+                    self.call_drop(&cx, ft, p.as_str())
+                }
+            }
+            // An owned closure is laid out as its captures.
+            Lambda(_, e, _) => self.call_drop(&cx, e, "%p")
+            WorldArena(_, _, storage) => self.call_drop(&cx, storage, "%p")
+            Array(e, n) => {
+                if n == 1 {
+                    self.call_drop(&cx, e, "%p")
+                } else if n > 1 && self.p.types.needs_drop(e) {
+                    let loop_info = cx.array_loop("%p", self.size(e))
+                    self.call_drop(&cx, e, loop_info.element.as_str())
+                    cx.finish_array_loop(loop_info, n)
+                }
+            }
+            Adt(_) => {
+                if self.p.types.variants(t).is_some() {
+                    let vs = self.p.types.variants(t).unwrap()
+                    let vs = vs.clone()
+                    let (_, el) = self.p.types.enum_layout(t)
+                    let tb = fmt.n(el.tag_bits as i128)
+                    let tag = cx.t()
+                    cx.line(fmt.f("{} = load i{}, ptr %p", [tag.as_str(), tb.as_str()]).as_str())
+                    var cases = String.new()
+                    var blocks = String.new()
+                    for vi, v in vs {
+                        var inner = FnCx.new(cx.tmp + 1000 * (vi + 1))
+                        var any = false
+                        for fi, ft in v.fields {
+                            if self.p.types.needs_drop(ft) {
+                                any = true
+                                let p = self.gep(&inner, "%p", el.fields[vi][fi])
+                                self.call_drop(&inner, ft, p.as_str())
+                            }
+                        }
+                        if any {
+                            let vn = fmt.n(vi as i128)
+                            cases.push_str(fmt.f(
+                                " i{} {}, label %v{}",
+                                [tb.as_str(), vn.as_str(), vn.as_str()]
+                            ).as_str())
+                            blocks.push_str(fmt.f("v{}:\n", [vn.as_str()]).as_str())
+                            cx.allocas.push_str(inner.allocas.as_str())
+                            blocks.push_str(inner.body.as_str())
+                            blocks.push_str("  br label %done\n")
+                        }
+                    }
+                    cx.line(fmt.f(
+                        "switch i{} {}, label %done [{} ]",
+                        [tb.as_str(), tag.as_str(), cases.as_str()]
+                    ).as_str())
+                    cx.body.push_str(blocks.as_str())
+                    cx.body.push_str("done:\n")
+                } else {
+                    let offs = self.p.types.field_offsets(t)
+                    for i, ft in self.p.types.field_tys(t) {
+                        let p = self.gep(&cx, "%p", offs[i])
+                        self.call_drop(&cx, ft, p.as_str())
+                    }
+                }
+            }
+            _ => {}
+        }
+        cx.line("ret void")
+        self.out.push_str(fmt.f(
+            "define internal void {}(ptr %p) {\nentry:\n{}{}}\n\n",
+            [g.as_str(), cx.allocas.as_str(), cx.body.as_str()]
+        ).as_str())
+    }
+
+    fn assign(inout self, inout cx: FnCx, body: Body, p: Place, r: Rvalue) {
+        let (dst, t) = self.place(&cx, body, p)
+        match r {
+            Use(o) => {
+                let v = self.operand(&cx, body, o)
+                self.store(&cx, t, v, dst.as_str())
+            }
+            Bin(op, a, b) => {
+                let at = self.operand_ty(body, a)
+                let av = self.operand(&cx, body, a)
+                let bv = self.operand(&cx, body, b)
+                let av = self.imm(&cx, av, at)
+                let bt = self.operand_ty(body, b)
+                let bv = self.imm(&cx, bv, bt)
+                let r = self.binop(&cx, op, at, av.as_str(), bv.as_str())
+                self.store_scalar(&cx, t, r.as_str(), dst.as_str())
+            }
+            Un(op, a) => {
+                let at = self.operand_ty(body, a)
+                let av = self.operand(&cx, body, a)
+                let av = self.imm(&cx, av, at)
+                let lt = self.scalar(at)
+                let r = cx.t()
+                let is_float = self.p.types.is_float(at)
+                match op {
+                    Neg => {
+                        if is_float {
+                            cx.line(fmt.f(
+                                "{} = fneg {} {}",
+                                [r.as_str(), lt.as_str(), av.as_str()]
+                            ).as_str())
+                        } else {
+                            cx.line(fmt.f(
+                                "{} = sub {} 0, {}",
+                                [r.as_str(), lt.as_str(), av.as_str()]
+                            ).as_str())
+                        }
+                    }
+                    Not => {
+                        if at == types.BOOL {
+                            cx.line(fmt.f(
+                                "{} = xor i1 {}, true",
+                                [r.as_str(), av.as_str()]
+                            ).as_str())
+                        } else {
+                            cx.line(fmt.f(
+                                "{} = xor {} {}, -1",
+                                [r.as_str(), lt.as_str(), av.as_str()]
+                            ).as_str())
+                        }
+                    }
+                }
+                self.store_scalar(&cx, t, r.as_str(), dst.as_str())
+            }
+            Cast(a, to, kind) => {
+                let at = self.operand_ty(body, a)
+                let av = self.operand(&cx, body, a)
+                let av = self.imm(&cx, av, at)
+                let r = match kind {
+                    MintWorldId => av.clone()
+                    _ => self.cast(&cx, av.as_str(), at, to)
+                }
+                self.store_scalar(&cx, t, r.as_str(), dst.as_str())
+            }
+            Ref(q) => self.store_addr(&cx, body, q, dst.as_str())
+            RefMut(q) => self.store_addr(&cx, body, q, dst.as_str())
+            Addr(q) => self.store_addr(&cx, body, q, dst.as_str())
+            Aggregate(kind, ops) => self.aggregate(&cx, body, kind, ops, dst.as_str(), t)
+            Discriminant(q) => {
+                let (qp, qt) = self.place(&cx, body, q)
+                let (_, el) = self.p.types.enum_layout(qt)
+                let tb = fmt.n(el.tag_bits as i128)
+                let tag = cx.t()
+                cx.line(fmt.f(
+                    "{} = load i{}, ptr {}",
+                    [tag.as_str(), tb.as_str(), qp.as_str()]
+                ).as_str())
+                let lt = self.scalar(t)
+                var bits: u32 = 64
+                match self.p.types.int(t) {
+                    Some(i) => bits = i.bits
+                    None => {}
+                }
+                var r = tag.clone()
+                if bits > el.tag_bits {
+                    r = cx.t()
+                    cx.line(fmt.f(
+                        "{} = zext i{} {} to {}",
+                        [r.as_str(), tb.as_str(), tag.as_str(), lt.as_str()]
+                    ).as_str())
+                }
+                self.store_scalar(&cx, t, r.as_str(), dst.as_str())
+            }
+            Offset(a, b) => {
+                let at = self.operand_ty(body, a)
+                let bt = self.operand_ty(body, b)
+                let av = self.operand(&cx, body, a)
+                let av = self.imm(&cx, av, at)
+                let bv = self.operand(&cx, body, b)
+                let bv = self.imm(&cx, bv, bt)
+                let e = self.p.types.pointee(at).unwrap()
+                let es = self.size(e)
+                let r = cx.t()
+                if es == 0 {
+                    cx.line(fmt.f(
+                        "{} = getelementptr i8, ptr {}, i64 0",
+                        [r.as_str(), av.as_str()]
+                    ).as_str())
+                } else {
+                    cx.line(fmt.f(
+                        "{} = getelementptr inbounds [{} x i8], ptr {}, i64 {}",
+                        [r.as_str(), fmt.n(es as i128).as_str(), av.as_str(), bv.as_str()]
+                    ).as_str())
+                }
+                cx.line(fmt.f("store ptr {}, ptr {}", [r.as_str(), dst.as_str()]).as_str())
+            }
+            Repeat(o, n) => self.repeat(&cx, body, o, n, dst.as_str(), t)
+        }
+    }
+
+    // A borrow or address of a place, stored.
+    fn store_addr(inout self, inout cx: FnCx, body: Body, q: Place, dst: str) {
+        let (qp, _) = self.place(&cx, body, q)
+        cx.line(fmt.f("store ptr {}, ptr {}", [qp.as_str(), dst]).as_str())
+    }
+
+    fn repeat(inout self, inout cx: FnCx, body: Body, o: Operand, n: u64, dst: str, t: u32) {
+        let e = match self.p.types.kind(t) {
+            Array(e, _) => e
+            _ => panic("repeat of non-array")
+        }
+        let es = self.size(e)
+        let v = self.operand(&cx, body, o)
+        if n == 0 || es == 0 {
+            return
+        }
+        if is_zero_imm(v) && !self.p.types.is_float(e) {
+            let s = fmt.n(self.size(t) as i128)
+            cx.line(fmt.f(
+                "call void @llvm.memset.p0.i64(ptr {}, i8 0, i64 {}, i1 false)",
+                [dst, s.as_str()]
+            ).as_str())
+            return
+        }
+        if n <= 16 {
+            for i in 0..n {
+                let p = self.gep(&cx, dst, i * es)
+                self.store(&cx, e, v.clone(), p.as_str())
+            }
+            return
+        }
+        let loop_info = cx.array_loop(dst, es)
+        self.store(&cx, e, v, loop_info.element.as_str())
+        cx.finish_array_loop(loop_info, n)
+    }
+
+    fn aggregate(
+        inout self,
+        inout cx: FnCx,
+        body: Body,
+        kind: mir.Agg,
+        ops: Vec(Operand),
+        dst: str,
+        t: u32
+    ) {
+        match kind {
+            Struct(_) => {
+                let offs = self.p.types.field_offsets(t)
+                let fts = self.p.types.field_tys(t)
+                for i, o in ops {
+                    let v = self.operand(&cx, body, o)
+                    let p = self.gep(&cx, dst, offs[i])
+                    self.store(&cx, fts[i], v, p.as_str())
+                }
+            }
+            Variant(_, vi) => {
+                let (_, el) = self.p.types.enum_layout(t)
+                cx.line(fmt.f(
+                    "store i{} {}, ptr {}",
+                    [fmt.n(el.tag_bits as i128).as_str(), fmt.n(vi as i128).as_str(), dst]
+                ).as_str())
+                let fts = self.p.types.variants(t).unwrap()[vi as i64].fields.clone()
+                for i, o in ops {
+                    let v = self.operand(&cx, body, o)
+                    let p = self.gep(&cx, dst, el.fields[vi as i64][i])
+                    self.store(&cx, fts[i], v, p.as_str())
+                }
+            }
+            Array(_) => {
+                let e = match self.p.types.kind(t) {
+                    Array(e, _) => e
+                    _ => panic("array aggregate of non-array")
+                }
+                let es = self.size(e)
+                for i, o in ops {
+                    let v = self.operand(&cx, body, o)
+                    let p = self.gep(&cx, dst, i as u64 * es)
+                    self.store(&cx, e, v, p.as_str())
+                }
+            }
+            View(_) | Closure(_) => {
+                let is_view = match kind {
+                    View(_) => true
+                    _ => false
+                }
+                let pv = self.operand(&cx, body, ops[0])
+                let pt = self.operand_ty(body, ops[0])
+                let pv = self.imm(&cx, pv, pt)
+                cx.line(fmt.f("store ptr {}, ptr {}", [pv.as_str(), dst]).as_str())
+                let lv = self.operand(&cx, body, ops[1])
+                let lt = self.operand_ty(body, ops[1])
+                let lv = self.imm(&cx, lv, lt)
+                let offset = if is_view { types.VIEW_LEN_OFFSET } else { self.p.types.ptr_size }
+                let p2 = self.gep(&cx, dst, offset)
+                cx.line(fmt.f(
+                    "store {} {}, ptr {}",
+                    [if is_view { "i64" } else { "ptr" }, lv.as_str(), p2.as_str()]
+                ).as_str())
+            }
+        }
+    }
+
+    fn binop(inout self, inout cx: FnCx, op: Op, t: u32, a: str, b: str) -> String {
+        let lt = self.scalar(t)
+        let r = cx.t()
+        match self.p.types.kind(t).clone() {
+            Float(_) => {
+                let inst = match op {
+                    Add => "fadd"
+                    Sub => "fsub"
+                    Mul => "fmul"
+                    Div => "fdiv"
+                    Rem => "frem"
+                    Eq => "fcmp oeq"
+                    Ne => "fcmp une"
+                    Lt => "fcmp olt"
+                    Le => "fcmp ole"
+                    Gt => "fcmp ogt"
+                    Ge => "fcmp oge"
+                    _ => panic("float op")
+                }
+                cx.line(fmt.f("{} = {} {} {}, {}", [r.as_str(), inst, lt.as_str(), a, b]).as_str())
+                r
+            }
+            Int(i) => self.int_binop(&cx, op, i, lt.as_str(), r, a, b)
+            WorldId(_) => {
+                cx.line(fmt.f(
+                    "{} = icmp {} i32 {}, {}",
+                    [r.as_str(), icmp(op, false), a, b]
+                ).as_str())
+                r
+            }
+            Bool => {
+                let inst = match op {
+                    Eq => "icmp eq"
+                    Ne | Xor => "icmp ne"
+                    And | LogAnd => "and"
+                    Or | LogOr => "or"
+                    _ => panic("bool op")
+                }
+                cx.line(fmt.f("{} = {} i1 {}, {}", [r.as_str(), inst, a, b]).as_str())
+                r
+            }
+            _ => {
+                // Pointers and function pointers: comparisons.
+                cx.line(fmt.f(
+                    "{} = icmp {} ptr {}, {}",
+                    [r.as_str(), icmp(op, false), a, b]
+                ).as_str())
+                r
+            }
+        }
+    }
+
+    fn int_binop(
+        inout self,
+        inout cx: FnCx,
+        op: Op,
+        i: types.IntTy,
+        lt: str,
+        sink r: String,
+        a: str,
+        b: str
+    ) -> String {
+        let s = i.signed
+        let checked = (op == Op.Add || op == Op.Sub || op == Op.Mul) && self.p.checked
+        if checked {
+            let name = if op == Op.Add { "add" } else if op == Op.Sub { "sub" } else { "mul" }
+            let f = fmt.f("llvm.{}{}.with.overflow.{}", [if s { "s" } else { "u" }, name, lt])
+            self.declare(
+                f.as_str(),
+                fmt.f("declare { {}, i1 } @{}({}, {})", [lt, f.as_str(), lt, lt]).as_str()
+            )
+            let pair = cx.t()
+            cx.line(fmt.f(
+                "{} = call { {}, i1 } @{}({} {}, {} {})",
+                [pair.as_str(), lt, f.as_str(), lt, a, lt, b]
+            ).as_str())
+            cx.line(fmt.f(
+                "{} = extractvalue { {}, i1 } {}, 0",
+                [r.as_str(), lt, pair.as_str()]
+            ).as_str())
+            let o = cx.t()
+            cx.line(fmt.f(
+                "{} = extractvalue { {}, i1 } {}, 1",
+                [o.as_str(), lt, pair.as_str()]
+            ).as_str())
+            self.check(&cx, o.as_str(), true, "integer overflow")
+            return r
+        }
+        var simple = ""
+        match op {
+            Add | AddWrap => simple = "add"
+            Sub | SubWrap => simple = "sub"
+            Mul | MulWrap => simple = "mul"
+            And => simple = "and"
+            Or => simple = "or"
+            Xor => simple = "xor"
+            _ => {}
+        }
+        if simple.len > 0 {
+            cx.line(fmt.f("{} = {} {} {}, {}", [r.as_str(), simple, lt, a, b]).as_str())
+            return r
+        }
+        match op {
+            Div | Rem => {
+                let div = op == Op.Div
+                let z = cx.t()
+                cx.line(fmt.f("{} = icmp eq {} {}, 0", [z.as_str(), lt, b]).as_str())
+                self.check(&cx, z.as_str(), true, "division by zero")
+                if s {
+                    // MIN / -1 wraps to MIN, and MIN % -1 is 0.
+                    let m1 = cx.t()
+                    cx.line(fmt.f("{} = icmp eq {} {}, -1", [m1.as_str(), lt, b]).as_str())
+                    let safe_b = cx.t()
+                    cx.line(fmt.f(
+                        "{} = select i1 {}, {} 1, {} {}",
+                        [safe_b.as_str(), m1.as_str(), lt, lt, b]
+                    ).as_str())
+                    let q = cx.t()
+                    cx.line(fmt.f(
+                        "{} = {} {} {}, {}",
+                        [q.as_str(), if div { "sdiv" } else { "srem" }, lt, a, safe_b.as_str()]
+                    ).as_str())
+                    let alt = cx.t()
+                    if div {
+                        cx.line(fmt.f("{} = sub {} 0, {}", [alt.as_str(), lt, a]).as_str())
+                    } else {
+                        cx.line(fmt.f("{} = add {} 0, 0", [alt.as_str(), lt]).as_str())
+                    }
+                    cx.line(fmt.f(
+                        "{} = select i1 {}, {} {}, {} {}",
+                        [r.as_str(), m1.as_str(), lt, alt.as_str(), lt, q.as_str()]
+                    ).as_str())
+                } else {
+                    cx.line(fmt.f(
+                        "{} = {} {} {}, {}",
+                        [r.as_str(), if div { "udiv" } else { "urem" }, lt, a, b]
+                    ).as_str())
+                }
+                r
+            }
+            Shl | Shr => {
+                let m = cx.t()
+                cx.line(fmt.f(
+                    "{} = and {} {}, {}",
+                    [m.as_str(), lt, b, fmt.n((i.bits - 1) as i128).as_str()]
+                ).as_str())
+                let inst = if op == Op.Shl { "shl" } else if s { "ashr" } else { "lshr" }
+                cx.line(fmt.f("{} = {} {} {}, {}", [r.as_str(), inst, lt, a, m.as_str()]).as_str())
+                r
+            }
+            Eq | Ne | Lt | Le | Gt | Ge => {
+                cx.line(fmt.f(
+                    "{} = icmp {} {} {}, {}",
+                    [r.as_str(), icmp(op, s), lt, a, b]
+                ).as_str())
+                r
+            }
+            _ => panic("logic op in codegen")
+        }
+    }
+
+    // Stops the program with a message when `cond` is `bad`.
+    fn check(inout self, inout cx: FnCx, cond: str, bad: bool, msg: str) {
+        let id = cx.id()
+        let ok = id.as_str() + ".ok"
+        let fail = id.as_str() + ".fail"
+        if bad {
+            cx.line(fmt.f(
+                "br i1 {}, label %{}, label %{}",
+                [cond, fail.as_str(), ok.as_str()]
+            ).as_str())
+        } else {
+            cx.line(fmt.f(
+                "br i1 {}, label %{}, label %{}",
+                [cond, ok.as_str(), fail.as_str()]
+            ).as_str())
+        }
+        cx.block(fail.as_str())
+        self.panic_msg(&cx, msg)
+        cx.block(ok.as_str())
+    }
+
+    fn cast(inout self, inout cx: FnCx, v: str, from: u32, to: u32) -> String {
+        let fk = self.p.types.kind(from).clone()
+        let tk = self.p.types.kind(to).clone()
+        let ft = self.scalar(from)
+        let tt = self.scalar(to)
+        let r = cx.t()
+        let from_int = self.p.types.is_int(from)
+        let to_int = self.p.types.is_int(to)
+        match fk {
+            Int(a) => match tk {
+                Int(b) => {
+                    if a.bits == b.bits {
+                        return String.from(v)
+                    }
+                    let inst = if b.bits < a.bits {
+                        "trunc" } else if a.signed { "sext"
+                        } else {
+                            "zext"
+                        }
+                    cx.line(fmt.f(
+                        "{} = {} {} {} to {}",
+                        [r.as_str(), inst, ft.as_str(), v, tt.as_str()]
+                    ).as_str())
+                    return r
+                }
+                Float(_) => {
+                    cx.line(fmt.f(
+                        "{} = {} {} {} to {}",
+                        [
+                            r.as_str(),
+                            if a.signed { "sitofp" } else { "uitofp" },
+                            ft.as_str(),
+                            v,
+                            tt.as_str()
+                        ]
+                    ).as_str())
+                    return r
+                }
+                _ => {}
+            }
+            Bool => match tk {
+                Int(_) => {
+                    cx.line(fmt.f("{} = zext i1 {} to {}", [r.as_str(), v, tt.as_str()]).as_str())
+                    return r
+                }
+                _ => {}
+            }
+            Float(a) => match tk {
+                Int(b) => {
+                    // Saturating: NaN is 0, out of range is the nearest end.
+                    let f = fmt.f(
+                        "llvm.fpto{}i.sat.{}.{}",
+                        [if b.signed { "s" } else { "u" }, tt.as_str(), ft.as_str()]
+                    )
+                    self.declare(
+                        f.as_str(),
+                        fmt.f("declare {} @{}({})", [tt.as_str(), f.as_str(), ft.as_str()]).as_str()
+                    )
+                    cx.line(fmt.f(
+                        "{} = call {} @{}({} {})",
+                        [r.as_str(), tt.as_str(), f.as_str(), ft.as_str(), v]
+                    ).as_str())
+                    return r
+                }
+                Float(b) => {
+                    if a == b {
+                        return String.from(v)
+                    }
+                    cx.line(fmt.f(
+                        "{} = {} {} {} to {}",
+                        [
+                            r.as_str(),
+                            if b > a { "fpext" } else { "fptrunc" },
+                            ft.as_str(),
+                            v,
+                            tt.as_str()
+                        ]
+                    ).as_str())
+                    return r
+                }
+                _ => {}
+            }
+            _ => {}
+        }
+        if from_int && tt == "ptr" {
+            cx.line(fmt.f("{} = inttoptr {} {} to ptr", [r.as_str(), ft.as_str(), v]).as_str())
+            return r
+        }
+        if to_int && ft == "ptr" {
+            cx.line(fmt.f("{} = ptrtoint ptr {} to {}", [r.as_str(), v, tt.as_str()]).as_str())
+            return r
+        }
+        String.from(v)
+    }
+
+    fn term(inout self, inout cx: FnCx, f: u32, body: Body, t: Term) {
+        match t {
+            Goto(b) => cx.line(("br label %bb" + fmt.n(b as i128)).as_str())
+            Switch(discr, targets, otherwise) => {
+                let dt = self.operand_ty(body, discr)
+                let dv = self.operand(&cx, body, discr)
+                let dv = self.imm(&cx, dv, dt)
+                let lt = self.scalar(dt)
+                let ob = fmt.n(otherwise as i128)
+                if dt == types.BOOL && targets.len() == 1 && targets[0].value == 0 {
+                    cx.line(fmt.f(
+                        "br i1 {}, label %bb{}, label %bb{}",
+                        [dv.as_str(), ob.as_str(), fmt.n(targets[0].block as i128).as_str()]
+                    ).as_str())
+                    return
+                }
+                var cases = String.new()
+                for x in targets {
+                    let v = if dt != types.BOOL {
+                        fmt.n(x.value)
+                    } else if x.value != 0 {
+                        String.from("true")
+                    } else {
+                        String.from("false")
+                    }
+                    cases.push_str(fmt.f(
+                        " {} {}, label %bb{}",
+                        [lt.as_str(), v.as_str(), fmt.n(x.block as i128).as_str()]
+                    ).as_str())
+                }
+                cx.line(fmt.f(
+                    "switch {} {}, label %bb{} [{} ]",
+                    [lt.as_str(), dv.as_str(), ob.as_str(), cases.as_str()]
+                ).as_str())
+            }
+            Return => {
+                let ret = self.p.fns[f as i64].sig.ret
+                if self.p.fns[f as i64].sig.c_abi { self.c_return(&cx, f); return }
+                if cx.sret.is_some() || ret == types.NEVER || self.is_zst(ret) {
+                    cx.line("ret void")
+                } else {
+                    let p = cx.locals[0].clone()
+                    let v = self.load_scalar(&cx, ret, p.as_str())
+                    let lt = self.scalar(ret)
+                    cx.line(fmt.f("ret {} {}", [lt.as_str(), v.as_str()]).as_str())
+                }
+            }
+            Unreachable | Pending => cx.line("unreachable")
+            Assert(cond, msg, next, _) => {
+                let ct = self.operand_ty(body, cond)
+                let cv = self.operand(&cx, body, cond)
+                let cv = self.imm(&cx, cv, ct)
+                let id = cx.id()
+                cx.line(fmt.f(
+                    "br i1 {}, label %bb{}, label %{}.fail",
+                    [cv.as_str(), fmt.n(next as i128).as_str(), id.as_str()]
+                ).as_str())
+                cx.block((id.as_str() + ".fail").as_str())
+                self.panic_msg(&cx, msg.as_str())
+            }
+            Call(callee, args, dest, next, _) => {
+                self.call(&cx, body, callee, args, dest)
+                cx.line(("br label %bb" + fmt.n(next as i128)).as_str())
+            }
+        }
+    }
+
+    fn value_passes(self, sig: types.Sig) -> Vec(ParamPass) {
+        var pass = Vec(ParamPass).new()
+        for t in sig.params {
+            pass.push(if self.p.types.is_ref(t) { ParamPass.Borrow } else { ParamPass.Value })
+        }
+        pass
+    }
+
+    fn call(
+        inout self,
+        inout cx: FnCx,
+        body: Body,
+        callee: Callee,
+        args: Vec(Operand),
+        dest: Place
+    ) {
+        let (dptr, dt) = self.place(&cx, body, dest)
+        match callee {
+            Fn(f) => {
+                let sig = self.p.fns[f as i64].sig.clone()
+                let pass = self.p.fns[f as i64].pass.clone()
+                let target = sym(self.p.fns[f as i64].symbol.as_str())
+                let variadic = self.p.fns[f as i64].variadic
+                self.emit_call_inst(
+                    &cx,
+                    body,
+                    sig,
+                    pass,
+                    target.as_str(),
+                    variadic,
+                    None,
+                    args,
+                    dptr.as_str(),
+                    dt
+                )
+            }
+            Ptr(o) => {
+                let ot = self.operand_ty(body, o)
+                let sig = match self.p.types.kind(ot) {
+                    FnPtr(s) => s.clone()
+                    _ => panic("call of a non-fnptr")
+                }
+                let v = self.operand(&cx, body, o)
+                let fp = self.imm(&cx, v, ot)
+                let pass = self.value_passes(sig)
+                self.emit_call_inst(
+                    &cx,
+                    body,
+                    sig,
+                    pass,
+                    fp.as_str(),
+                    sig.variadic,
+                    None,
+                    args,
+                    dptr.as_str(),
+                    dt
+                )
+            }
+            Closure(o) => {
+                let ot = self.operand_ty(body, o)
+                let sig = match self.p.types.kind(ot) {
+                    Closure(s) => s.clone()
+                    _ => panic("call of a non-closure")
+                }
+                let cp = match o {
+                    Copy(p) => p.clone()
+                    Move(p) => p.clone()
+                    Const(_) => panic("closure constant")
+                }
+                let (cptr, _) = self.place(&cx, body, cp)
+                let fp = cx.t()
+                cx.line(fmt.f("{} = load ptr, ptr {}", [fp.as_str(), cptr.as_str()]).as_str())
+                let offset = self.p.types.ptr_size
+                let ep = self.gep(&cx, cptr.as_str(), offset)
+                let env = cx.t()
+                cx.line(fmt.f("{} = load ptr, ptr {}", [env.as_str(), ep.as_str()]).as_str())
+                var params = Vec(u32).new()
+                params.push(self.p.types.ptr(types.U8))
+                for t in sig.params {
+                    params.push(t)
+                }
+                var pass = Vec(ParamPass).new()
+                pass.push(ParamPass.Value)
+                for x in self.value_passes(sig) {
+                    pass.push(x)
+                }
+                let s2 = types.Sig { params: params, ret: sig.ret, c_abi: false, variadic: false }
+                // The environment goes first.
+                self.emit_call_inst(
+                    &cx,
+                    body,
+                    s2,
+                    pass,
+                    fp.as_str(),
+                    false,
+                    Some(env),
+                    args,
+                    dptr.as_str(),
+                    dt
+                )
+            }
+            Intrinsic(i) => self.intrinsic(&cx, body, i, args, dptr.as_str(), dt)
+        }
+    }
+
+    fn emit_call_inst(
+        inout self,
+        inout cx: FnCx,
+        body: Body,
+        sig: types.Sig,
+        pass: Vec(ParamPass),
+        target: str,
+        variadic: bool,
+        sink env: Option(String),
+        args: Vec(Operand),
+        dptr: str,
+        dt: u32
+    ) {
+        if sig.c_abi { self.c_call(&cx, body, sig, target, args, dptr); return }
+        let ret = sig.ret
+        var actual = Vec(String).new()
+        let sret = ret != types.NEVER && !self.is_zst(ret) && !self.is_scalar(ret)
+        if sret {
+            actual.push("ptr " + dptr)
+        }
+        var pi = 0
+        var param_tys = Vec(String).new()
+        if sret {
+            param_tys.push(String.from("ptr"))
+        }
+        match env {
+            Some(e) => {
+                actual.push("ptr " + e.as_str())
+                param_tys.push(String.from("ptr"))
+                pi = 1
+            }
+            None => {}
+        }
+        for ai, o in args {
+            let idx = ai + pi
+            let pt = if idx < sig.params.len() { sig.params[idx] } else { self.operand_ty(body, o) }
+            let pp = if idx < pass.len() { pass[idx] } else { ParamPass.Value }
+            let v = self.operand(&cx, body, o)
+            if self.is_scalar(pt) {
+                let x = self.imm(&cx, v, pt)
+                let ty = self.scalar_param(pt)
+                actual.push(ty.as_str() + " " + x.as_str())
+                param_tys.push(self.scalar(pt))
+            } else {
+                // Aggregates by pointer; a callee that owns the value gets
+                // its own copy unless the value was moved.
+                let moved = match o {
+                    Move(_) => true
+                    _ => false
+                }
+                var direct: Option(String) = None
+                if pp == ParamPass.Value || pp == ParamPass.Owned && moved {
+                    direct = mem_of(v)
+                }
+                let p = match direct {
+                    Some(m) => m
+                    None => {
+                        let tmp = cx.alloca(self.size(pt), self.align(pt))
+                        self.store(&cx, pt, v, tmp.as_str())
+                        tmp
+                    }
+                }
+                actual.push("ptr " + p.as_str())
+                param_tys.push(String.from("ptr"))
+            }
+        }
+        var rty = String.from("void")
+        if ret == types.NEVER || self.is_zst(ret) || sret {
+            rty = String.from("void")
+        } else {
+            rty = self.scalar_result(ret)
+        }
+        var fnty = rty.clone()
+        if variadic {
+            var fixed = Vec(String).new()
+            let nfixed = sig.params.len() + (if sret { 1 } else { 0 })
+            for i, x in param_tys {
+                if i < nfixed {
+                    fixed.push(x.clone())
+                }
+            }
+            let prefix = if fixed.len() == 0 { String.new() } else { join(fixed, ", ") + ", " }
+            fnty = fmt.f("{} ({}...)", [rty.as_str(), prefix.as_str()])
+        }
+        if rty == "void" {
+            cx.line(fmt.f(
+                "call {} {}({})",
+                [fnty.as_str(), target, join(actual, ", ").as_str()]
+            ).as_str())
+        } else {
+            let r = cx.t()
+            cx.line(fmt.f(
+                "{} = call {} {}({})",
+                [r.as_str(), fnty.as_str(), target, join(actual, ", ").as_str()]
+            ).as_str())
+            self.store_scalar(&cx, dt, r.as_str(), dptr)
+        }
+        if ret == types.NEVER {
+            cx.line("unreachable")
+            let id = cx.id()
+            cx.block((id.as_str() + ".dead").as_str())
+        }
+    }
+
+    fn intrinsic(
+        inout self,
+        inout cx: FnCx,
+        body: Body,
+        i: Intrinsic,
+        args: Vec(Operand),
+        dptr: str,
+        dt: u32
+    ) {
+        var vals = Vec(String).new()
+        for o in args {
+            let t = self.operand_ty(body, o)
+            let v = self.operand(&cx, body, o)
+            let x = if self.is_scalar(t) { self.imm(&cx, v, t) } else { String.new() }
+            vals.push(x)
+        }
+        match i {
+            Trap => {
+                cx.line(self.trap_call())
+                cx.line("unreachable")
+                let id = cx.id()
+                cx.block((id.as_str() + ".dead").as_str())
+            }
+            Syscall => {
+                let (asm, cons) = syscall_asm(self.p.target, vals.len())
+                var argl = Vec(String).new()
+                for v in vals {
+                    argl.push("i64 " + v.as_str())
+                }
+                let r = cx.t()
+                cx.line(fmt.f(
+                    "{} = call i64 asm sideeffect \"{}\", \"{}\"({})",
+                    [r.as_str(), asm.as_str(), cons.as_str(), join(argl, ", ").as_str()]
+                ).as_str())
+                self.store_scalar(&cx, dt, r.as_str(), dptr)
+            }
+            Copy(e) => {
+                let es = self.size(e)
+                let n = cx.t()
+                cx.line(fmt.f(
+                    "{} = mul i64 {}, {}",
+                    [n.as_str(), vals[2].as_str(), fmt.n(es as i128).as_str()]
+                ).as_str())
+                cx.line(fmt.f(
+                    "call void @llvm.memmove.p0.p0.i64(ptr {}, ptr {}, i64 {}, i1 false)",
+                    [vals[0].as_str(), vals[1].as_str(), n.as_str()]
+                ).as_str())
+            }
+            Fill => cx.line(fmt.f(
+                "call void @llvm.memset.p0.i64(ptr {}, i8 {}, i64 {}, i1 false)",
+                [vals[0].as_str(), vals[1].as_str(), vals[2].as_str()]
+            ).as_str())
+            Sqrt(t) => self.math(&cx, "sqrt", t, vals, dptr, dt)
+            Floor(t) => self.math(&cx, "floor", t, vals, dptr, dt)
+            Ceil(t) => self.math(&cx, "ceil", t, vals, dptr, dt)
+            Trunc(t) => self.math(&cx, "trunc", t, vals, dptr, dt)
+            Round(t) => self.math(&cx, "round", t, vals, dptr, dt)
+            Abs(t) => self.math(&cx, "fabs", t, vals, dptr, dt)
+            Overflowing(op, t) => {
+                let lt = self.scalar(t)
+                let signed = match self.p.types.int(t) {
+                    Some(i) => i.signed
+                    None => false
+                }
+                let name = if op == Op.Add { "add" } else if op == Op.Sub { "sub" } else { "mul" }
+                let f = fmt.f(
+                    "llvm.{}{}.with.overflow.{}",
+                    [if signed { "s" } else { "u" }, name, lt.as_str()]
+                )
+                self.declare(
+                    f.as_str(),
+                    fmt.f(
+                        "declare { {}, i1 } @{}({}, {})",
+                        [lt.as_str(), f.as_str(), lt.as_str(), lt.as_str()]
+                    ).as_str()
+                )
+                let pair = cx.t()
+                cx.line(fmt.f(
+                    "{} = call { {}, i1 } @{}({} {}, {} {})",
+                    [
+                        pair.as_str(),
+                        lt.as_str(),
+                        f.as_str(),
+                        lt.as_str(),
+                        vals[0].as_str(),
+                        lt.as_str(),
+                        vals[1].as_str()
+                    ]
+                ).as_str())
+                let r = cx.t()
+                cx.line(fmt.f(
+                    "{} = extractvalue { {}, i1 } {}, 0",
+                    [r.as_str(), lt.as_str(), pair.as_str()]
+                ).as_str())
+                let o = cx.t()
+                cx.line(fmt.f(
+                    "{} = extractvalue { {}, i1 } {}, 1",
+                    [o.as_str(), lt.as_str(), pair.as_str()]
+                ).as_str())
+                let offs = self.p.types.field_offsets(dt)
+                let p0 = self.gep(&cx, dptr, offs[0])
+                self.store_scalar(&cx, t, r.as_str(), p0.as_str())
+                let p1 = self.gep(&cx, dptr, offs[1])
+                self.store_scalar(&cx, types.BOOL, o.as_str(), p1.as_str())
+            }
+            Copysign(t) => {
+                let lt = self.scalar(t)
+                let suffix = if lt == "float" { "f32" } else { "f64" }
+                let f = "llvm.copysign." + suffix
+                self.declare(
+                    f.as_str(),
+                    fmt.f(
+                        "declare {} @{}({}, {})",
+                        [lt.as_str(), f.as_str(), lt.as_str(), lt.as_str()]
+                    ).as_str()
+                )
+                let r = cx.t()
+                cx.line(fmt.f(
+                    "{} = call {} @{}({} {}, {} {})",
+                    [
+                        r.as_str(),
+                        lt.as_str(),
+                        f.as_str(),
+                        lt.as_str(),
+                        vals[0].as_str(),
+                        lt.as_str(),
+                        vals[1].as_str()
+                    ]
+                ).as_str())
+                self.store_scalar(&cx, dt, r.as_str(), dptr)
+            }
+            Argc => {
+                let r = cx.t()
+                cx.line(fmt.f("{} = load i64, ptr @jihoo.argc", [r.as_str()]).as_str())
+                self.store_scalar(&cx, dt, r.as_str(), dptr)
+            }
+            Argv => {
+                let r = cx.t()
+                cx.line(fmt.f("{} = load ptr, ptr @jihoo.argv", [r.as_str()]).as_str())
+                self.store_scalar(&cx, dt, r.as_str(), dptr)
+            }
+            EfiImage => {
+                let r = cx.t()
+                cx.line(fmt.f("{} = load ptr, ptr @jihoo.efi.image", [r.as_str()]).as_str())
+                self.store_scalar(&cx, dt, r.as_str(), dptr)
+            }
+            EfiSystemTable => {
+                let r = cx.t()
+                cx.line(fmt.f("{} = load ptr, ptr @jihoo.efi.system_table", [r.as_str()]).as_str())
+                self.store_scalar(&cx, dt, r.as_str(), dptr)
+            }
+            AtomicLoad(t) => {
+                let lt = self.mem_scalar(t)
+                let a = fmt.n(self.align(t) as i128)
+                var r = cx.t()
+                cx.line(fmt.f(
+                    "{} = load atomic {}, ptr {} seq_cst, align {}",
+                    [r.as_str(), lt.as_str(), vals[0].as_str(), a.as_str()]
+                ).as_str())
+                if t == types.BOOL {
+                    let b = cx.t()
+                    cx.line(fmt.f("{} = trunc i8 {} to i1", [b.as_str(), r.as_str()]).as_str())
+                    r = b
+                }
+                self.store_scalar(&cx, dt, r.as_str(), dptr)
+            }
+            AtomicStore(t) => {
+                let lt = self.mem_scalar(t)
+                let a = fmt.n(self.align(t) as i128)
+                let v = self.widen_bool(&cx, t, vals[1].as_str())
+                cx.line(fmt.f(
+                    "store atomic {} {}, ptr {} seq_cst, align {}",
+                    [lt.as_str(), v.as_str(), vals[0].as_str(), a.as_str()]
+                ).as_str())
+            }
+            AtomicRmw(op, t) => {
+                let lt = self.mem_scalar(t)
+                let v = self.widen_bool(&cx, t, vals[1].as_str())
+                var r = cx.t()
+                let o = if op == "swap" { "xchg" } else { op.as_str() }
+                cx.line(fmt.f(
+                    "{} = atomicrmw {} ptr {}, {} {} seq_cst",
+                    [r.as_str(), o, vals[0].as_str(), lt.as_str(), v.as_str()]
+                ).as_str())
+                if t == types.BOOL {
+                    let b = cx.t()
+                    cx.line(fmt.f("{} = trunc i8 {} to i1", [b.as_str(), r.as_str()]).as_str())
+                    r = b
+                }
+                self.store_scalar(&cx, dt, r.as_str(), dptr)
+            }
+            AtomicCas(t) => {
+                let lt = self.mem_scalar(t)
+                let e = self.widen_bool(&cx, t, vals[1].as_str())
+                let n = self.widen_bool(&cx, t, vals[2].as_str())
+                let pair = cx.t()
+                cx.line(fmt.f(
+                    "{} = cmpxchg ptr {}, {} {}, {} {} seq_cst seq_cst",
+                    [
+                        pair.as_str(),
+                        vals[0].as_str(),
+                        lt.as_str(),
+                        e.as_str(),
+                        lt.as_str(),
+                        n.as_str()
+                    ]
+                ).as_str())
+                let r = cx.t()
+                cx.line(fmt.f(
+                    "{} = extractvalue { {}, i1 } {}, 1",
+                    [r.as_str(), lt.as_str(), pair.as_str()]
+                ).as_str())
+                self.store_scalar(&cx, dt, r.as_str(), dptr)
+            }
+            Fence => cx.line("fence seq_cst")
+            VolatileLoad(t) => {
+                let lt = self.mem_scalar(t)
+                let a = fmt.n(self.align(t) as i128)
+                var r = cx.t()
+                cx.line(fmt.f(
+                    "{} = load volatile {}, ptr {}, align {}",
+                    [r.as_str(), lt.as_str(), vals[0].as_str(), a.as_str()]
+                ).as_str())
+                if t == types.BOOL {
+                    let b = cx.t()
+                    cx.line(fmt.f("{} = trunc i8 {} to i1", [b.as_str(), r.as_str()]).as_str())
+                    r = b
+                }
+                self.store_scalar(&cx, dt, r.as_str(), dptr)
+            }
+            VolatileStore(t) => {
+                let lt = self.mem_scalar(t)
+                let a = fmt.n(self.align(t) as i128)
+                let v = self.widen_bool(&cx, t, vals[1].as_str())
+                cx.line(fmt.f(
+                    "store volatile {} {}, ptr {}, align {}",
+                    [lt.as_str(), v.as_str(), vals[0].as_str(), a.as_str()]
+                ).as_str())
+            }
+            Asm(_, _, _) => {}
+        }
+    }
+
+    // `sqrt` and friends; `abs` of an integer.
+    fn math(inout self, inout cx: FnCx, name: str, t: u32, vals: Vec(String), dptr: str, dt: u32) {
+        let lt = self.scalar(t)
+        let r = cx.t()
+        if self.p.types.is_int(t) {
+            let f = "llvm.abs." + lt.as_str()
+            self.declare(
+                f.as_str(),
+                fmt.f("declare {} @{}({}, i1)", [lt.as_str(), f.as_str(), lt.as_str()]).as_str()
+            )
+            cx.line(fmt.f(
+                "{} = call {} @{}({} {}, i1 false)",
+                [r.as_str(), lt.as_str(), f.as_str(), lt.as_str(), vals[0].as_str()]
+            ).as_str())
+        } else {
+            let suffix = if lt == "float" { "f32" } else { "f64" }
+            let f = fmt.f("llvm.{}.{}", [name, suffix])
+            self.declare(
+                f.as_str(),
+                fmt.f("declare {} @{}({})", [lt.as_str(), f.as_str(), lt.as_str()]).as_str()
+            )
+            cx.line(fmt.f(
+                "{} = call {} @{}({} {})",
+                [r.as_str(), lt.as_str(), f.as_str(), lt.as_str(), vals[0].as_str()]
+            ).as_str())
+        }
+        self.store_scalar(&cx, dt, r.as_str(), dptr)
+    }
+
+    fn widen_bool(inout self, inout cx: FnCx, t: u32, v: str) -> String {
+        if t != types.BOOL {
+            return String.from(v)
+        }
+        let r = cx.t()
+        cx.line(fmt.f("{} = zext i1 {} to i8", [r.as_str(), v]).as_str())
+        r
+    }
+
+    // ---- the program's entry and runtime pieces ----
+
+    fn entry(inout self) {
+        let Some(main) = self.p.entry else { return }
+        let ret = self.p.fns[main as i64].sig.ret
+        let s = sym(self.p.fns[main as i64].symbol.as_str())
+        // Calls main and leaves its exit status, as an i32, in %code.
+        var call = String.new()
+        if self.is_zst(ret) || ret == types.NEVER {
+            call.push_str(fmt.f("  call void {}()\n", [s.as_str()]).as_str())
+            call.push_str("  %code = add i32 0, 0\n")
+        } else {
+            let lt = self.scalar(ret)
+            call.push_str(fmt.f("  %r = call {} {}()\n", [lt.as_str(), s.as_str()]).as_str())
+            let conv = match self.p.types.kind(ret) {
+                Int(i) => {
+                    if i.bits == 32 {
+                        String.from("%code = add i32 %r, 0")
+                    } else if i.bits > 32 {
+                        fmt.f("%code = trunc {} %r to i32", [lt.as_str()])
+                    } else {
+                        fmt.f(
+                            "%code = {} {} %r to i32",
+                            [if i.signed { "sext" } else { "zext" }, lt.as_str()]
+                        )
+                    }
+                }
+                Bool => String.from("%code = zext i1 %r to i32")
+                _ => String.from("%code = add i32 0, 0")
+            }
+            call.push_str(fmt.f("  {}\n", [conv.as_str()]).as_str())
+        }
+        match self.p.profile {
+            Native => {
+                let start = ignore_sigpipe(self.p.target) + call.as_str()
+                self.out.push_str(fmt.f(
+                    "define i32 @main(i32 %argc, ptr %argv) {\nentry:\n  %a = sext i32 %argc to i64\n  store i64 %a, ptr @jihoo.argc\n  store ptr %argv, ptr @jihoo.argv\n{}  ret i32 %code\n}\n\n",
+                    [start.as_str()]
+                ).as_str())
+            }
+            Freestanding => {
+                let start = ignore_sigpipe(self.p.target) + call.as_str()
+                self.freestanding_start(start.as_str())
+            }
+            Uefi => self.uefi_main(call.as_str())
+            Wasi => {
+                self.declare(
+                    "jihoo_wasi_proc_exit",
+                    "declare void @jihoo_wasi_proc_exit(i32) \"wasm-import-module\"=\"wasi_snapshot_preview1\" \"wasm-import-name\"=\"proc_exit\""
+                )
+                self.out.push_str("define void @_start() {\nentry:\n")
+                if self.declared_names.contains("jihoo_wasi_init".to_string()) {
+                    self.out.push_str("  call void @jihoo_wasi_init()\n")
+                }
+                self.out.push_str(call.as_str())
+                self.out.push_str("  %ok = icmp eq i32 %code, 0\n  br i1 %ok, label %done, label %exit\nexit:\n  call void @jihoo_wasi_proc_exit(i32 %code)\n  unreachable\ndone:\n  ret void\n}\n\n")
+            }
+        }
+    }
+
+    fn freestanding_start(inout self, call: str) {
+        // `_start`: the stack holds argc, then argv.
+        self.out.push_str(fmt.f("module asm \"{}\"\n\n", [start_asm(self.p.target)]).as_str())
+        let (exit_asm, cons) = syscall_asm(self.p.target, 2)
+        let exit_no = match self.p.target {
+            X86_64 => "231"
+            Wasm32 => panic("native assembly on WebAssembly")
+            Aarch64 => "94"
+        }
+        self.out.push_str(fmt.f(
+            "define void @jihoo.start(ptr %sp) {\nentry:\n  %argc = load i64, ptr %sp\n  store i64 %argc, ptr @jihoo.argc\n  %argv = getelementptr i8, ptr %sp, i64 8\n  store ptr %argv, ptr @jihoo.argv\n{}  %c64 = sext i32 %code to i64\n  %x = call i64 asm sideeffect \"{}\", \"{}\"(i64 {}, i64 %c64)\n  unreachable\n}\n\n",
+            [call, exit_asm.as_str(), cons.as_str(), exit_no]
+        ).as_str())
+        self.out.push_str(MEM_FUNCTIONS)
+    }
+
+    // `efi_main(image, system_table)`, where the firmware starts the
+    // image: it keeps both for `efi_image()` and `efi_system_table()`,
+    // calls main and returns its exit status as an EFI status, 0 for 0 and
+    // otherwise the code with the error bit set. Without a C runtime, the
+    // module also defines the memory functions, `__chkstk` (Windows
+    // conventions probe the stack of large frames) and `_fltused`.
+    fn uefi_main(inout self, call: str) {
+        self.out.push_str(fmt.f("module asm \"{}\"\n\n", [chkstk_asm(self.p.target)]).as_str())
+        self.out.push_str(fmt.f(
+            "define i64 @efi_main(ptr %image, ptr %table) {\nentry:\n  store ptr %image, ptr @jihoo.efi.image\n  store ptr %table, ptr @jihoo.efi.system_table\n{}  %c64 = zext i32 %code to i64\n  %err = or i64 %c64, {}\n  %failed = icmp ne i32 %code, 0\n  %status = select i1 %failed, i64 %err, i64 0\n  ret i64 %status\n}\n\n@_fltused = weak global i32 0\n\n",
+            [call, EFI_ERROR]
+        ).as_str())
+        self.out.push_str(MEM_FUNCTIONS)
+    }
+
+    // How a trap stops the program: UEFI firmware would halt on the
+    // invalid instruction, so a UEFI program exits with status 132 instead.
+    fn trap_call(self) -> str {
+        match self.p.profile {
+            Uefi => "call void @jihoo.efi.exit(i64 -9223372036854775676)"
+            _ => trap_call(self.p.target)
+        }
+    }
+
+    // `jihoo.panic(msg, len)`: writes the message to standard error and
+    // stops. Uses the system call directly, so it works without libc.
+    fn runtime(inout self) {
+        match self.p.panic_handler {
+            Some(h) => {
+                self.handler_runtime(h)
+                return
+            }
+            None => {}
+        }
+        match self.p.profile {
+            Wasi => {
+                self.out.push_str(
+                    "define internal void @jihoo.panic(ptr %m, i64 %n) cold noreturn {\nentry:\n"
+                )
+                if self.p.entry.is_some() && self.declared_names.contains(
+                    "jihoo_wasi_panic".to_string()
+                ) {
+                    self.out.push_str("  call void @jihoo_wasi_panic(ptr %m, i64 %n)\n")
+                } else {
+                    self.out.push_str("  call void @llvm.trap()\n")
+                }
+                self.out.push_str("  unreachable\n}\n\n")
+                self.declare_runtime()
+                return
+            }
+            Uefi => {
+                self.uefi_runtime()
+                return
+            }
+            _ => {}
+        }
+        let (wasm, wcons) = syscall_asm(self.p.target, 4)
+        let (prefix, plen) = self.str_global("panic: ")
+        let (nl, _) = self.str_global("\n")
+        let write_no = match self.p.target {
+            X86_64 => "1"
+            Wasm32 => panic("native assembly on WebAssembly")
+            Aarch64 => "64"
+        }
+        let w = wasm.as_str()
+        let c = wcons.as_str()
+        self.out.push_str(fmt.f(
+            "define internal void @jihoo.panic(ptr %m, i64 %n) cold noreturn {\nentry:\n  %a = call i64 asm sideeffect \"{}\", \"{}\"(i64 {}, i64 2, ptr {}, i64 {})\n  %b = call i64 asm sideeffect \"{}\", \"{}\"(i64 {}, i64 2, ptr %m, i64 %n)\n  %d = call i64 asm sideeffect \"{}\", \"{}\"(i64 {}, i64 2, ptr {}, i64 1)\n  {}\n  unreachable\n}\n\n",
+            [
+                w,
+                c,
+                write_no,
+                prefix.as_str(),
+                fmt.n(plen as i128).as_str(),
+                w,
+                c,
+                write_no,
+                w,
+                c,
+                write_no,
+                nl.as_str(),
+                trap_call(self.p.target)
+            ]
+        ).as_str())
+        self.declare_runtime()
+    }
+
+    // With a `#[panic_handler]`, `jihoo.panic` passes the message to it as a
+    // `str` and calls nothing of the system or the firmware.
+    fn handler_runtime(inout self, h: u32) {
+        self.out.push_str(fmt.f(
+            "define internal void @jihoo.panic(ptr %m, i64 %n) cold noreturn {\nentry:\n  %s = alloca { ptr, i64 }\n  store ptr %m, ptr %s\n  %l = getelementptr i8, ptr %s, i64 8\n  store i64 %n, ptr %l\n  call void {}(ptr %s)\n  unreachable\n}\n\n",
+            [sym(self.p.fns[h as i64].symbol.as_str()).as_str()]
+        ).as_str())
+        match self.p.profile {
+            Uefi => self.out.push_str(UEFI_RUNTIME)
+            _ => {}
+        }
+        self.declare_runtime()
+    }
+
+    // `jihoo.panic` writes to the firmware's standard error console (or its
+    // output console), a byte at a time: ASCII as it is, `?` for other
+    // characters, a line break as CR LF. `jihoo.efi.exit(status)` ends the
+    // image with the boot services' `Exit`.
+    fn uefi_runtime(inout self) {
+        let (prefix, plen) = self.str_global("panic: ")
+        let (nl, _) = self.str_global("\n")
+        self.out.push_str(fmt.f(
+            "define internal void @jihoo.panic(ptr %m, i64 %n) cold noreturn {\nentry:\n  call void @jihoo.efi.write(ptr {}, i64 {})\n  call void @jihoo.efi.write(ptr %m, i64 %n)\n  call void @jihoo.efi.write(ptr {}, i64 1)\n  {}\n  unreachable\n}\n\n",
+            [prefix.as_str(), fmt.n(plen as i128).as_str(), nl.as_str(), self.trap_call()]
+        ).as_str())
+        self.out.push_str(UEFI_RUNTIME)
+        self.declare_runtime()
+    }
+
+    fn declare_runtime(inout self) {
+        self.declare(
+            "llvm.memcpy.p0.p0.i64",
+            "declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)"
+        )
+        self.declare(
+            "llvm.memmove.p0.p0.i64",
+            "declare void @llvm.memmove.p0.p0.i64(ptr, ptr, i64, i1)"
+        )
+        self.declare("llvm.memset.p0.i64", "declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)")
+        self.declare("llvm.trap", "declare void @llvm.trap() cold noreturn nounwind")
+    }
+}
+
+// The LLVM function attributes for the profile and code generation options.
+fn attributes(options: target.Codegen, t: Target, profile: target.Profile) -> String {
+    var a = String.new()
+    if options.no_red_zone { a.push_str("noredzone") }
+    match options.sanitize {
+        Off => {}
+        Address => {
+            if a.len() > 0 { a.push(' ') }
+            a.push_str("sanitize_address")
+        }
+        Thread => {
+            if a.len() > 0 { a.push(' ') }
+            a.push_str("sanitize_thread")
+        }
+    }
+    if options.general_regs_only {
+        if a.len() > 0 { a.push(' ') }
+        // What Rust's x86_64-unknown-none and aarch64-unknown-none-softfloat
+        // turn off. Programs have no floats here (sema rejects them), so
+        // soft-float only keeps x87 out.
+        a.push_str(match t {
+            X86_64 => "\"target-features\"=\"-mmx,-sse,-sse2,-sse3,-ssse3,-sse4.1,-sse4.2,-avx,-avx2,-avx512f,+soft-float\""
+            Wasm32 => panic("general registers only requires a native architecture")
+            Aarch64 => "\"target-features\"=\"-neon,-fp-armv8\""
+        })
+    }
+    if profile.bare() {
+        if a.len() > 0 { a.push(' ') }
+        // Keep LLVM from introducing libc calls in bare programs.
+        a.push_str("\"no-builtins\"")
+    }
+    a
+}
+
+// The functions of `ir`, each with the attribute group `attrs`: every
+// `define` the compiler writes, its runtime and memory functions included,
+// is one line that ends with its opening brace.
+fn with_attributes(ir: str, attrs: str) -> String {
+    var out = String.new()
+    for line in ir.line_iter() {
+        if line.starts_with("define ") && line.ends_with(" {") {
+            // The attributes come before a `!dbg` attachment.
+            let end = match line.find(" !dbg !") {
+                Some(i) => i
+                None => line.len - 2
+            }
+            out.push_str(line[0..end])
+            out.push_str(" #0")
+            out.push_str(line[end..line.len])
+            out.push('\n')
+        } else {
+            out.push_str(line)
+            out.push('\n')
+        }
+    }
+    out.push_str("attributes #0 = { ")
+    out.push_str(attrs)
+    out.push_str(" }\n")
+    out
+}
+
+fn mem_of(v: V) -> Option(String) {
+    match v {
+        Mem(m) => Some(m.clone())
+        _ => None
+    }
+}
+
+fn is_zero_imm(v: V) -> bool {
+    match v {
+        Imm(x) => x == "0" || x == "false" || x == "null"
+        _ => false
+    }
+}
+
+fn icmp(op: Op, signed: bool) -> str {
+    match op {
+        Eq => "eq"
+        Ne => "ne"
+        Lt => if signed { "slt" } else { "ult" }
+        Le => if signed { "sle" } else { "ule" }
+        Gt => if signed { "sgt" } else { "ugt" }
+        Ge => if signed { "sge" } else { "uge" }
+        _ => panic("not a comparison")
+    }
+}
+
+// The instruction that stops the program on a trap. `llvm.trap` is `ud2`
+// (SIGILL) on x86_64 but `brk` (SIGTRAP) on aarch64; `udf` gives SIGILL
+// there too, so a trap exits with 132 on every target.
+fn trap_call(t: Target) -> str {
+    match t {
+        X86_64 | Wasm32 => "call void @llvm.trap()"
+        Aarch64 => "call void asm sideeffect \"udf #0\", \"\"()"
+    }
+}
+
+// Inline assembly for a system call with `n` operands (the number first).
+fn syscall_asm(t: Target, n: i64) -> (String, String) {
+    var regs = Vec(str).new()
+    match t {
+        X86_64 => {
+            for r in ["{rax}", "{rdi}", "{rsi}", "{rdx}", "{r10}", "{r8}", "{r9}"] {
+                regs.push(r)
+            }
+        }
+        Wasm32 => panic("native assembly on WebAssembly")
+        Aarch64 => {
+            for r in ["{x8}", "{x0}", "{x1}", "{x2}", "{x3}", "{x4}", "{x5}"] {
+                regs.push(r)
+            }
+        }
+    }
+    var ins = String.new()
+    for i in 0..n {
+        if i > 0 {
+            ins.push(',')
+        }
+        ins.push_str(regs[i])
+    }
+    match t {
+        X86_64 => (String.from("syscall"), "={rax}," + ins.as_str() + ",~{rcx},~{r11},~{memory}")
+        Wasm32 => panic("native assembly on WebAssembly")
+        Aarch64 => (String.from("svc #0"), "={x0}," + ins.as_str() + ",~{memory}")
+    }
+}
+
+// Before main: `rt_sigaction(SIGPIPE, { SIG_IGN }, null, 8)`, so that a
+// write to a pipe nobody reads fails with EPIPE (`BrokenPipe`) instead of
+// ending the program. `std.sys` ends it by SIGPIPE when that write was to
+// standard output or standard error, and restores the default in the
+// programs it starts.
+fn ignore_sigpipe(t: Target) -> String {
+    let (asm, cons) = syscall_asm(t, 5)
+    let no = match t {
+        X86_64 => "13"
+        Wasm32 => panic("native assembly on WebAssembly")
+        Aarch64 => "134"
+    }
+    fmt.f(
+        "  %sigpipe = alloca [4 x i64]\n  store [4 x i64] [i64 1, i64 0, i64 0, i64 0], ptr %sigpipe\n  %sigpipe.r = call i64 asm sideeffect \"{}\", \"{}\"(i64 {}, i64 13, ptr %sigpipe, i64 0, i64 8)\n",
+        [asm.as_str(), cons.as_str(), no]
+    )
+}
+
+// `_start`, and `jihoo_clone(flags, stack, ptid, ctid, start, arg)` for
+// `std.os_thread`: the `clone` system call, after which the new thread,
+// on its own stack, calls `start(arg)` and exits.
+fn start_asm(t: Target) -> str {
+    match t {
+        X86_64 => ".globl _start\\0A_start:\\0A  xor %rbp, %rbp\\0A  mov %rsp, %rdi\\0A  and $-16, %rsp\\0A  call jihoo.start\\0A  hlt\\0A.globl jihoo_clone\\0Ajihoo_clone:\\0A  and $-16, %rsi\\0A  sub $16, %rsi\\0A  mov %r9, (%rsi)\\0A  mov %r8, 8(%rsi)\\0A  mov %rcx, %r10\\0A  xor %r8d, %r8d\\0A  mov $56, %eax\\0A  syscall\\0A  test %rax, %rax\\0A  jnz 1f\\0A  xor %ebp, %ebp\\0A  pop %rdi\\0A  pop %rax\\0A  call *%rax\\0A  xor %edi, %edi\\0A  mov $60, %eax\\0A  syscall\\0A  hlt\\0A1:\\0A  ret\\0A"
+        Wasm32 => panic("native assembly on WebAssembly")
+        Aarch64 => ".globl _start\\0A_start:\\0A  mov x29, #0\\0A  mov x30, #0\\0A  mov x0, sp\\0A  bl jihoo.start\\0A  brk #0\\0A.globl jihoo_clone\\0Ajihoo_clone:\\0A  and x1, x1, #-16\\0A  stp x5, x4, [x1, #-16]!\\0A  mov x4, x3\\0A  mov x3, xzr\\0A  mov x8, #220\\0A  svc #0\\0A  cbnz x0, 1f\\0A  mov x29, xzr\\0A  mov x30, xzr\\0A  ldp x0, x1, [sp], #16\\0A  blr x1\\0A  mov x0, xzr\\0A  mov x8, #93\\0A  svc #0\\0A  brk #0\\0A1:\\0A  ret\\0A"
+    }
+}
+
+// The error bit of an EFI status.
+const EFI_ERROR = "-9223372036854775808"
+
+// `__chkstk`, which Windows conventions call before a frame of more than a
+// page to touch each of its pages in order: on x86_64 with the size in rax,
+// on aarch64 with the size / 16 in x15 (compiler-rt's).
+fn chkstk_asm(t: Target) -> str {
+    match t {
+        X86_64 => ".globl __chkstk\\0A__chkstk:\\0A  push %rcx\\0A  push %rax\\0A  cmp $0x1000, %rax\\0A  lea 24(%rsp), %rcx\\0A  jb 1f\\0A2:\\0A  sub $0x1000, %rcx\\0A  test %rcx, (%rcx)\\0A  sub $0x1000, %rax\\0A  cmp $0x1000, %rax\\0A  ja 2b\\0A1:\\0A  sub %rax, %rcx\\0A  test %rcx, (%rcx)\\0A  pop %rax\\0A  pop %rcx\\0A  ret\\0A"
+        Wasm32 => panic("native assembly on WebAssembly")
+        Aarch64 => ".globl __chkstk\\0A__chkstk:\\0A  lsl x16, x15, #4\\0A  mov x17, sp\\0A1:\\0A  sub x17, x17, #4096\\0A  subs x16, x16, #4096\\0A  ldr xzr, [x17]\\0A  b.gt 1b\\0A  ret\\0A"
+    }
+}
+
+// `jihoo.efi.write(bytes, n)` and `jihoo.efi.exit(status)` (see
+// `uefi_runtime`). The offsets are those of the UEFI system table (ConOut
+// 64, StdErr 80, BootServices 96), the text output protocol (OutputString
+// 8) and the boot services (Exit 216).
+const UEFI_RUNTIME = "define internal void @jihoo.efi.write(ptr %m, i64 %n) cold {\nentry:\n  %buf = alloca [3 x i16], align 2\n  %st = load ptr, ptr @jihoo.efi.system_table\n  %nost = icmp eq ptr %st, null\n  br i1 %nost, label %done, label %find\nfind:\n  %errp = getelementptr i8, ptr %st, i64 80\n  %err = load ptr, ptr %errp\n  %outp = getelementptr i8, ptr %st, i64 64\n  %out0 = load ptr, ptr %outp\n  %noerr = icmp eq ptr %err, null\n  %out = select i1 %noerr, ptr %out0, ptr %err\n  %fp = getelementptr i8, ptr %out, i64 8\n  %f = load ptr, ptr %fp\n  br label %head\nhead:\n  %i = phi i64 [ 0, %find ], [ %i1, %next ]\n  %more = icmp ult i64 %i, %n\n  br i1 %more, label %body, label %done\nbody:\n  %bp = getelementptr i8, ptr %m, i64 %i\n  %b = load i8, ptr %bp\n  %top = and i8 %b, -64\n  %cont = icmp eq i8 %top, -128\n  br i1 %cont, label %next, label %show\nshow:\n  %ascii = icmp sge i8 %b, 0\n  %bw = zext i8 %b to i16\n  %c = select i1 %ascii, i16 %bw, i16 63\n  %nl = icmp eq i8 %b, 10\n  %c0 = select i1 %nl, i16 13, i16 %c\n  %c1 = select i1 %nl, i16 10, i16 0\n  store i16 %c0, ptr %buf\n  %p1 = getelementptr i16, ptr %buf, i64 1\n  store i16 %c1, ptr %p1\n  %p2 = getelementptr i16, ptr %buf, i64 2\n  store i16 0, ptr %p2\n  %r = call i64 %f(ptr %out, ptr %buf)\n  br label %next\nnext:\n  %i1 = add i64 %i, 1\n  br label %head\ndone:\n  ret void\n}\n\ndefine internal void @jihoo.efi.exit(i64 %status) cold noreturn {\nentry:\n  %st = load ptr, ptr @jihoo.efi.system_table\n  %bsp = getelementptr i8, ptr %st, i64 96\n  %bs = load ptr, ptr %bsp\n  %fp = getelementptr i8, ptr %bs, i64 216\n  %f = load ptr, ptr %fp\n  %image = load ptr, ptr @jihoo.efi.image\n  %r = call i64 %f(ptr %image, i64 %status, i64 0, ptr null)\n  call void @llvm.trap()\n  unreachable\n}\n\n"
+
+// Without libc, LLVM's calls to `memcpy` and friends need definitions;
+// The bare profile's "no-builtins" keeps LLVM from turning these loops into calls.
+const MEM_FUNCTIONS = "define weak ptr @memcpy(ptr %d, ptr %s, i64 %n) {\nentry:\n  br label %head\nhead:\n  %i = phi i64 [ 0, %entry ], [ %i1, %body ]\n  %c = icmp ult i64 %i, %n\n  br i1 %c, label %body, label %done\nbody:\n  %sp = getelementptr i8, ptr %s, i64 %i\n  %dp = getelementptr i8, ptr %d, i64 %i\n  %b = load i8, ptr %sp\n  store i8 %b, ptr %dp\n  %i1 = add i64 %i, 1\n  br label %head\ndone:\n  ret ptr %d\n}\n\ndefine weak ptr @memmove(ptr %d, ptr %s, i64 %n) {\nentry:\n  %fwd = icmp ule ptr %d, %s\n  br i1 %fwd, label %f.head, label %b.head\nf.head:\n  %i = phi i64 [ 0, %entry ], [ %i1, %f.body ]\n  %c = icmp ult i64 %i, %n\n  br i1 %c, label %f.body, label %done\nf.body:\n  %sp = getelementptr i8, ptr %s, i64 %i\n  %dp = getelementptr i8, ptr %d, i64 %i\n  %b = load i8, ptr %sp\n  store i8 %b, ptr %dp\n  %i1 = add i64 %i, 1\n  br label %f.head\nb.head:\n  %j = phi i64 [ %n, %entry ], [ %j1, %b.body ]\n  %cj = icmp ugt i64 %j, 0\n  br i1 %cj, label %b.body, label %done\nb.body:\n  %j1 = sub i64 %j, 1\n  %sq = getelementptr i8, ptr %s, i64 %j1\n  %dq = getelementptr i8, ptr %d, i64 %j1\n  %bq = load i8, ptr %sq\n  store i8 %bq, ptr %dq\n  br label %b.head\ndone:\n  ret ptr %d\n}\n\ndefine weak ptr @memset(ptr %d, i32 %v, i64 %n) {\nentry:\n  %b = trunc i32 %v to i8\n  br label %head\nhead:\n  %i = phi i64 [ 0, %entry ], [ %i1, %body ]\n  %c = icmp ult i64 %i, %n\n  br i1 %c, label %body, label %done\nbody:\n  %dp = getelementptr i8, ptr %d, i64 %i\n  store i8 %b, ptr %dp\n  %i1 = add i64 %i, 1\n  br label %head\ndone:\n  ret ptr %d\n}\n\ndefine weak i32 @memcmp(ptr %a, ptr %b, i64 %n) {\nentry:\n  br label %head\nhead:\n  %i = phi i64 [ 0, %entry ], [ %i1, %next ]\n  %c = icmp ult i64 %i, %n\n  br i1 %c, label %body, label %same\nbody:\n  %ap = getelementptr i8, ptr %a, i64 %i\n  %bp = getelementptr i8, ptr %b, i64 %i\n  %x = load i8, ptr %ap\n  %y = load i8, ptr %bp\n  %eq = icmp eq i8 %x, %y\n  br i1 %eq, label %next, label %diff\nnext:\n  %i1 = add i64 %i, 1\n  br label %head\ndiff:\n  %xz = zext i8 %x to i32\n  %yz = zext i8 %y to i32\n  %d = sub i32 %xz, %yz\n  ret i32 %d\nsame:\n  ret i32 0\n}\n\n"
+
+// The innermost lexical block around byte `at`, or `outer`.
+fn innermost(blocks: [(u32, u32, i64)], at: u32, outer: i64) -> i64 {
+    var scope = outer
+    for (lo, hi, n) in blocks {
+        if lo <= at && at < hi { scope = n }
+    }
+    scope
+}

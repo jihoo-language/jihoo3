@@ -1,0 +1,464 @@
+// JSON shared by the compiler, language server and test runner. Numbers keep
+// their spelling, so that request ids are echoed back exactly.
+
+pub enum Json {
+    Null
+    Bool(bool)
+    Num(String)
+    Str(String)
+    Arr(Vec(Json))
+    Obj(Vec(Member))
+}
+
+pub struct Member {
+    pub key: String
+    pub value: Json
+}
+
+impl Clone for Json {
+    fn clone(self) -> Json {
+        match self {
+            Null => Json.Null
+            Bool(b) => Json.Bool(b)
+            Num(n) => Json.Num(n.clone())
+            Str(s) => Json.Str(s.clone())
+            Arr(xs) => Json.Arr(xs.clone())
+            Obj(ms) => Json.Obj(ms.clone())
+        }
+    }
+}
+
+impl Clone for Member {
+    fn clone(self) -> Member {
+        Member { key: self.key.clone(), value: self.value.clone() }
+    }
+}
+
+impl Json {
+    // The member named `key` of an object.
+    pub fn get(self, key: str) -> Option(ref Json) {
+        match self {
+            Obj(ms) => {
+                for i in 0..ms.len() {
+                    if ms[i].key == key { return Some(ms[i].value) }
+                }
+                None
+            }
+            _ => None
+        }
+    }
+
+    // The member at a path of keys, or `Null`.
+    pub fn at(self, keys: [str]) -> Json {
+        var cur: Option(ref Json) = Some(self)
+        for k in keys {
+            let Some(node) = cur else { return Json.Null }
+            cur = node.get(k)
+        }
+        match cur {
+            Some(node) => node.clone()
+            None => Json.Null
+        }
+    }
+
+    pub fn str_or(self, default: str) -> String {
+        match self {
+            Str(s) => s.clone()
+            _ => default.to_string()
+        }
+    }
+
+    pub fn int_or(self, default: i64) -> i64 {
+        match self {
+            Num(n) => match n.as_str().parse_int() {
+                Some(i) => i
+                None => default
+            }
+            _ => default
+        }
+    }
+
+    pub fn is_null(self) -> bool {
+        match self {
+            Null => true
+            _ => false
+        }
+    }
+
+    pub fn write(self, inout out: String) {
+        match self {
+            Null => out.push_str("null")
+            Bool(b) => out.push_str(if b { "true" } else { "false" })
+            Num(n) => out.push_str(n.as_str())
+            Str(s) => json_string(&out, s.as_str())
+            Arr(xs) => {
+                out.push('[')
+                for i, x in xs {
+                    if i > 0 { out.push(',') }
+                    x.write(&out)
+                }
+                out.push(']')
+            }
+            Obj(ms) => {
+                out.push('{')
+                for i, m in ms {
+                    if i > 0 { out.push(',') }
+                    json_string(&out, m.key.as_str())
+                    out.push(':')
+                    m.value.write(&out)
+                }
+                out.push('}')
+            }
+        }
+    }
+
+    pub fn to_text(self) -> String {
+        var s = String.new()
+        self.write(&s)
+        s
+    }
+}
+
+// Building objects: `obj().with("a", int(1))`.
+pub fn obj() -> Json {
+    Json.Obj(Vec(Member).new())
+}
+
+pub fn int(n: i64) -> Json {
+    Json.Num(n.to_string())
+}
+
+pub fn text(s: str) -> Json {
+    Json.Str(s.to_string())
+}
+
+impl Json {
+    pub fn with(sink self, key: str, sink value: Json) -> Json {
+        var j = self
+        match &j {
+            Obj(ms) => ms.push(Member { key: key.to_string(), value: value })
+            _ => {}
+        }
+        j
+    }
+}
+
+const PATH_LOOKUP_INPUT: str = "{\"params\":{\"position\":{\"line\":4,\"line\":9}},\"null\":null,\"items\":[1]}"
+
+fn lookup_copies() -> (Json, Json) {
+    let root = parse(PATH_LOOKUP_INPUT).unwrap()
+    (root.at([]), root.at(["params", "position"]))
+}
+
+#[test]
+fn path_lookup() {
+    let (whole, selected) = lookup_copies()
+    assert(whole.to_text() == PATH_LOOKUP_INPUT, "empty path clones the root")
+    let selected = selected.with("owned", int(7))
+    assert(
+        selected.to_text() == "{\"line\":4,\"line\":9,\"owned\":7}",
+        "selected object survives the root"
+    )
+    assert(whole.at(["params", "position", "owned"]).is_null(), "independent selected object")
+    assert(whole.at(["params", "position", "line"]).int_or(-1) == 4, "first matching key")
+    assert(whole.at(["params", "missing", "line"]).is_null(), "missing intermediate key")
+    assert(whole.at(["params", "missing"]).is_null(), "missing last key")
+    assert(whole.at(["null"]).is_null() && whole.at(["null", "key"]).is_null(), "null member")
+    assert(whole.at(["params", "position", "line", "key"]).is_null(), "scalar member")
+    assert(whole.at(["items", "0"]).is_null(), "array member")
+
+    var deep = int(17)
+    for _ in 0..128 { deep = obj().with("child", deep) }
+    assert(deep.at(["child"; 128]).int_or(-1) == 17, "deep path")
+    assert(deep.at(["missing"; 2048]).is_null(), "early miss in long path")
+}
+
+// The value `text` holds, if it is exactly one JSON value.
+pub fn parse(text: str) -> Option(Json) {
+    var p = Parser { text: text, pos: 0, depth: 0 }
+    let v = p.value()?
+    p.space()
+    if p.pos != text.len { return None }
+    Some(v)
+}
+
+struct Parser {
+    text: str
+    pos: i64
+    depth: i64
+}
+
+impl Parser {
+    fn space(inout self) {
+        while self.pos < self.text.len {
+            let b = self.text[self.pos]
+            if b != ' ' && b != '\t' && b != '\n' && b != '\r' { break }
+            self.pos += 1
+        }
+    }
+
+    fn eat(inout self, word: str) -> bool {
+        if self.pos + word.len <= self.text.len &&
+            self.text[self.pos..self.pos + word.len] == word {
+            self.pos += word.len
+            return true
+        }
+        false
+    }
+
+    fn eat_byte(inout self, byte: u8) -> bool {
+        if self.pos >= self.text.len || self.text[self.pos] != byte { return false }
+        self.pos += 1
+        true
+    }
+
+    fn digits(inout self) -> bool {
+        let start = self.pos
+        while self.pos < self.text.len && is_digit(self.text[self.pos]) { self.pos += 1 }
+        self.pos > start
+    }
+
+    fn number(inout self) -> Option(Json) {
+        let start = self.pos
+        self.eat_byte('-')
+        // The integer part is either one zero or a nonzero digit followed by digits.
+        if self.eat_byte('0') {
+            if self.pos < self.text.len && is_digit(self.text[self.pos]) { return None }
+        } else if !self.digits() { return None }
+        if self.eat_byte('.') && !self.digits() { return None }
+        if self.eat_byte('e') || self.eat_byte('E') {
+            let _ = self.eat_byte('+') || self.eat_byte('-')
+            if !self.digits() { return None }
+        }
+        Some(Json.Num(self.text[start..self.pos].to_string()))
+    }
+
+    fn value(inout self) -> Option(Json) {
+        self.space()
+        if self.pos >= self.text.len || self.depth > 512 { return None }
+        let b = self.text[self.pos]
+        if b == '{' {
+            self.pos += 1
+            self.depth += 1
+            var ms = Vec(Member).new()
+            self.space()
+            if self.eat("}") {
+                self.depth -= 1
+                return Some(Json.Obj(ms))
+            }
+            loop {
+                self.space()
+                let key = self.string()?
+                self.space()
+                if !self.eat(":") { return None }
+                let v = self.value()?
+                ms.push(Member { key: key, value: v })
+                self.space()
+                if self.eat("}") { break }
+                if !self.eat(",") { return None }
+            }
+            self.depth -= 1
+            Some(Json.Obj(ms))
+        } else if b == '[' {
+            self.pos += 1
+            self.depth += 1
+            var xs = Vec(Json).new()
+            self.space()
+            if self.eat("]") {
+                self.depth -= 1
+                return Some(Json.Arr(xs))
+            }
+            loop {
+                xs.push(self.value()?)
+                self.space()
+                if self.eat("]") { break }
+                if !self.eat(",") { return None }
+            }
+            self.depth -= 1
+            Some(Json.Arr(xs))
+        } else if b == '"' {
+            Some(Json.Str(self.string()?))
+        } else if b == '-' || is_digit(b) {
+            self.number()
+        } else if self.eat("null") {
+            Some(Json.Null)
+        } else if self.eat("true") {
+            Some(Json.Bool(true))
+        } else if self.eat("false") {
+            Some(Json.Bool(false))
+        } else {
+            None
+        }
+    }
+
+    fn string(inout self) -> Option(String) {
+        if !self.eat("\"") { return None }
+        var s = String.new()
+        loop {
+            if self.pos >= self.text.len { return None }
+            let b = self.text[self.pos]
+            self.pos += 1
+            if b == '"' { break }
+            if b != '\\' {
+                s.push(b)
+                continue
+            }
+            if self.pos >= self.text.len { return None }
+            let e = self.text[self.pos]
+            self.pos += 1
+            if e == 'n' {
+                s.push('\n')
+            } else if e == 't' {
+                s.push('\t')
+            } else if e == 'r' {
+                s.push('\r')
+            } else if e == 'b' {
+                s.push(8)
+            } else if e == 'f' {
+                s.push(12)
+            } else if e == 'u' {
+                var c = self.hex4()?
+                // A surrogate pair is one character.
+                if c >= 0xd800 && c < 0xdc00 && self.eat("\\u") {
+                    let low = self.hex4()?
+                    if low < 0xdc00 || low >= 0xe000 { return None }
+                    c = 0x10000 + ((c - 0xd800) << 10) + (low - 0xdc00)
+                }
+                push_utf8(&s, c)
+            } else {
+                s.push(e)
+            }
+        }
+        Some(s)
+    }
+
+    fn hex4(inout self) -> Option(i64) {
+        if self.pos + 4 > self.text.len { return None }
+        var n = 0
+        for _ in 0..4 {
+            let c = self.text[self.pos]
+            let d = if is_digit(c) {
+                (c - '0') as i64
+            } else if c >= 'a' && c <= 'f' {
+                (c - 'a') as i64 + 10
+            } else if c >= 'A' && c <= 'F' {
+                (c - 'A') as i64 + 10
+            } else {
+                return None
+            }
+            n = n * 16 + d
+            self.pos += 1
+        }
+        Some(n)
+    }
+}
+
+pub fn push_utf8(inout s: String, c: i64) {
+    if c < 0x80 {
+        s.push(c as u8)
+    } else if c < 0x800 {
+        s.push((0xc0 | (c >> 6)) as u8)
+        s.push((0x80 | (c & 63)) as u8)
+    } else if c < 0x10000 {
+        s.push((0xe0 | (c >> 12)) as u8)
+        s.push((0x80 | ((c >> 6) & 63)) as u8)
+        s.push((0x80 | (c & 63)) as u8)
+    } else {
+        s.push((0xf0 | (c >> 18)) as u8)
+        s.push((0x80 | ((c >> 12) & 63)) as u8)
+        s.push((0x80 | ((c >> 6) & 63)) as u8)
+        s.push((0x80 | (c & 63)) as u8)
+    }
+}
+
+#[test]
+fn json_number_spelling() {
+    for spelling in [
+        "0", "-0", "42", "-42", "0.01", "-19.000", "1e0", "1E+0002", "-0.0e-04",
+        "12345678901234567890123456789012345678901234567890.001E-12345678901234567890",
+    ] {
+        let value = parse(" \t" + spelling + "\r\n").unwrap()
+        assert(value.to_text() == spelling, spelling)
+    }
+    let document = "{\"numbers\":[0,-0,2.00,1e+02,43E-0]}"
+    assert(parse(document).unwrap().to_text() == document, "nested number spelling")
+}
+
+#[test]
+fn json_rejects_invalid_numbers() {
+    for number in [
+        "01", "-01", "00.5", "+1", "-", "--2", "1-2", ".1", "1.", "1.e2", "1e",
+        "1e+", "1E-", "1e+-2", "1e2e3", "1e 2", "0x10", "NaN", "Infinity", "١",
+    ] {
+        assert(parse(number).is_none(), number)
+        assert(parse("[" + number + "]").is_none(), number)
+        assert(parse("{\"n\":" + number + "}").is_none(), number)
+    }
+}
+
+// Escape control bytes and keep valid UTF-8. Invalid parts use the same
+// replacement character as text diagnostics, so stderr is valid JSON/UTF-8.
+pub fn json_string(inout out: String, s: str) {
+    let digits = "0123456789abcdef"
+    out.push('"')
+    var i = 0
+    while i < s.len {
+        let b = s[i]
+        if b == '"' || b == '\\' {
+            out.push('\\')
+            out.push(b)
+            i += 1
+        } else if b < 0x20 {
+            out.push_str("\\u00")
+            out.push(digits[(b >> 4) as i64])
+            out.push(digits[(b & 15) as i64])
+            i += 1
+        } else {
+            let n = utf8_at(s, i)
+            if n > 0 {
+                out.push_str(s[i..i + n])
+                i += n
+            } else {
+                out.push_str("\xef\xbf\xbd")
+                i -= n
+            }
+        }
+    }
+    out.push('"')
+}
+
+// The length of the UTF-8 character at `s[i]`, or, if the bytes there are
+// not one, minus the length of the invalid part (at least one byte): the
+// longest prefix of a character that is valid so far, as Rust's
+// `from_utf8_lossy` counts them.
+pub fn utf8_at(s: str, i: i64) -> i64 {
+    let c = s[i]
+    if c < 0x80 {
+        return 1
+    }
+    if c < 0xc2 || c > 0xf4 {
+        return -1
+    }
+    let n = if c < 0xe0 { 2 } else if c < 0xf0 { 3 } else { 4 }
+    // The second byte's range rules out overlong forms, surrogates and code
+    // points past U+10FFFF.
+    var lo: u8 = 0x80
+    var hi: u8 = 0xbf
+    if c == 0xe0 {
+        lo = 0xa0
+    } else if c == 0xed {
+        hi = 0x9f
+    } else if c == 0xf0 {
+        lo = 0x90
+    } else if c == 0xf4 {
+        hi = 0x8f
+    }
+    for j in 1..n {
+        if i + j >= s.len || s[i + j] < lo || s[i + j] > hi {
+            return 0 - j
+        }
+        lo = 0x80
+        hi = 0xbf
+    }
+    n
+}

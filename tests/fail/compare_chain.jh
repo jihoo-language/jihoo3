@@ -1,0 +1,6 @@
+// Join successive comparisons with `&&`.
+// error: comparisons do not chain; use `&&`
+fn main() {
+    let x = 2
+    println(1 < x < 3)
+}

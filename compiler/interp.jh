@@ -1,0 +1,1702 @@
+// Bounded MIR execution for compile-time expressions. All addresses refer
+// to allocations in this interpreter, never to the compiler process.
+// Layout and scalar widths come from the target's Types table.
+import diag
+import lex
+import mir
+import sema
+import types
+
+type Diag = diag.Diag
+type Span = diag.Span
+type Types = types.Types
+type Const = mir.Const
+
+type Value = Vec(u8)
+
+const MAX_STEPS: u64 = 1000000
+const MAX_MEMORY: u64 = 67108864
+const MAX_ALLOCATIONS: i64 = 1000000
+const MAX_DEPTH: u32 = 128
+// Keep null and the small dangling pointers used for empty buffers apart
+// from real allocations on a 32-bit target.
+const FIRST_ADDR32: u64 = 65536
+
+struct Allocation {
+    bytes: Value
+    initialized: Vec(bool)
+    pointers: Vec(bool)
+    base32: u32
+    live: bool
+    readonly: bool
+    // From the allocator (`std.sys.alloc_bytes`), so `free_bytes` may
+    // release it.
+    heap: bool
+}
+
+// Where a result keeps its elements, so that they become static bytes:
+// the offsets of its pointer and length, the element type, and the view
+// type of the constant (`str` or a slice).
+pub struct Buffer {
+    pub ptr: u64
+    pub len: u64
+    pub elem: u32
+    pub view: u32
+}
+
+struct Frame {
+    locals: Vec(u64)
+}
+
+struct Cost { calls: u64, steps: u64, bytes: u64, allocations: u64 }
+
+pub struct FunctionCost {
+    pub name: String
+    pub span: Span
+    pub calls: u64
+    pub steps: u64
+    pub bytes: u64
+    pub allocations: u64
+}
+
+pub struct Report {
+    pub span: Span
+    pub success: bool
+    pub steps: u64
+    pub bytes: u64
+    pub allocations: u64
+    pub max_depth: u32
+    pub functions: Vec(FunctionCost)
+}
+
+pub struct Interpreter {
+    memory: Vec(Allocation)
+    used: u64
+    steps: u64
+    max_depth: u32
+    trace_notes: u32
+    profile: bool
+    current: i64
+    costs: Vec(Cost)
+    // The `Drop` impl of each type that has one: type -> function.
+    drops: Map(u32, u32)
+}
+
+fn error(span: Span, msg: str) -> Diag {
+    Diag.new(span, msg).note(None, "while evaluating at compile time")
+}
+
+fn zero(n: u64) -> Value {
+    var v = Value.new()
+    for _ in 0..n as i64 { v.push(0) }
+    v
+}
+
+fn bits(v: Value, span: Span) -> Result(u128, Diag) {
+    if v.len() > 16 { return Err(error(span, "expected a scalar compile-time value")) }
+    var n: u128 = 0
+    for i, b in v { n = n | ((b as u128) << (i * 8) as u32) }
+    Ok(n)
+}
+
+fn integer(n: u128, size: u64) -> Value {
+    var v = Value.new()
+    for i in 0..size as i64 { v.push((n >> (i * 8) as u32) as u8) }
+    v
+}
+
+fn part(v: Value, off: u64, n: u64) -> Value {
+    var r = Value.new()
+    for i in 0..n as i64 { r.push(v[off as i64 + i]) }
+    r
+}
+
+fn put(inout v: Value, off: u64, x: Value) {
+    for i, b in x { v[off as i64 + i] = b }
+}
+
+fn view_field(t: Types, ty: u32, i: u32) -> u32 {
+    // A closure has two opaque pointer fields, unlike a slice's pointer
+    // and scalar length. Reading its environment must preserve provenance.
+    let el = match t.kind(ty) {
+        Closure(_) => types.U8
+        Slice(el) => { if i != 0 { return types.I64 }; el }
+        Str => { if i != 0 { return types.I64 }; types.U8 }
+        _ => return types.U64
+    }
+    for j, k in t.kinds { match k { Ptr(x) => { if x == el { return j as u32 } }, _ => {} } }
+    panic("view element pointer type is interned")
+}
+
+// A raw pointer cast can change the apparent type of an indirect call.
+// Check before indexing argument locals or treating the return bytes as
+// the caller's type. Lifted closures take one extra environment pointer.
+fn matches_callee(t: Types, ty: u32, actual: types.Sig) -> bool {
+    match t.kind(ty) {
+        FnPtr(expected) => expected == actual
+        Closure(expected) => {
+            if actual.variadic || actual.ret != expected.ret ||
+                actual.params.len() != expected.params.len() + 1 ||
+                t.pointee(actual.params[0]).is_none() { return false }
+            for i, param in expected.params {
+                if param != actual.params[i + 1] { return false }
+            }
+            true
+        }
+        _ => false
+    }
+}
+
+pub fn signed(t: Types, v: u128, ty: u32) -> i128 {
+    match t.int(ty) {
+        Some(i) => {
+            if i.signed && i.bits < 128 && (v >> (i.bits - 1)) & 1 == 1 {
+                return (v | (!0 as u128 << i.bits)) as i128
+            }
+        }
+        None => {}
+    }
+    v as i128
+}
+
+// Scalar MIR arithmetic shared with exhaustive erasure evaluation.
+pub fn scalar_binary(t: Types, op: lex.Op, x: u128, y: u128, ty: u32, checked: bool,
+    span: Span) -> Result(u128, Diag) {
+        let sx = signed(t, x, ty)
+        let sy = signed(t, y, ty)
+        let int = t.int(ty)
+        var width: u32 = 64
+        var is_signed = false
+        match int { Some(i) => { width = i.bits; is_signed = i.signed }, None => {} }
+        let n = (y as u32) % width
+        var operation = op
+        if !checked {
+            operation = match op {
+                Add => lex.Op.AddWrap
+                Sub => lex.Op.SubWrap
+                Mul => lex.Op.MulWrap
+                _ => op
+            }
+        }
+        // Use the constant folder's checked 128-bit arithmetic and signed
+        // comparisons, then verify the narrower target width below.
+        var result: u128 = 0
+        if ty == types.BOOL {
+            result = match op {
+                And | LogAnd => if x != 0 && y != 0 { 1 } else { 0 }
+                Or | LogOr => if x != 0 || y != 0 { 1 } else { 0 }
+                Eq => if x == y { 1 } else { 0 }
+                Ne | Xor => if x != y { 1 } else { 0 }
+                _ => return Err(error(
+                    span,
+                    "unsupported bool operation during compile-time evaluation"
+                ))
+            }
+        } else {
+            let folded = sema.fold_128(operation, if is_signed {
+                sx
+            } else { x as i128 }, if is_signed { sy } else { y as i128 }, is_signed, ty, span)?
+            result = match folded.c {
+                Int(v, _) => v as u128
+                Bool(v) => if v { 1 } else { 0 }
+                _ => 0
+            }
+            if checked && width < 128 &&
+                (op == lex.Op.Add || op == lex.Op.Sub || op == lex.Op.Mul) {
+                if is_signed {
+                    let limit: i128 = 1 << (width - 1)
+                    if (result as i128) < 0 - limit ||
+                        result as i128 >= limit { return Err(error(
+                        span,
+                        "the result overflows its type"
+                    )) }
+                } else if result >= (1 as u128 << width) { return Err(error(
+                    span,
+                    "the result overflows its type"
+                )) }
+            }
+            // The shift count is reduced by the operand width, not 128.
+            if op == lex.Op.Shl { result = x << n }
+            if op == lex.Op.Shr { result = if is_signed { (sx >> n) as u128 } else { x >> n } }
+            // A narrower MIN / -1 is computed exactly in 128 bits, and the
+            // result's width wraps it to MIN, as at run time.
+        }
+        Ok(result)
+    }
+
+// Reinterpret the host float's bits, rather than converting its value.
+// All supported targets use IEEE floats and little-endian memory.
+fn float_bytes(v: f64, ty: u32) -> Value {
+    if ty == types.F32 {
+        var x = v as f32
+        return integer(unsafe { *(&x as *u32) } as u128, 4)
+    }
+    var x = v
+    integer(unsafe { *(&x as *u64) } as u128, 8)
+}
+
+fn float_value(v: Value, ty: u32, span: Span) -> Result(f64, Diag) {
+    let n = bits(v, span)?
+    if ty == types.F32 {
+        var x = n as u32
+        return Ok(unsafe { *(&x as *f32) } as f64)
+    }
+    var x = n as u64
+    Ok(unsafe { *(&x as *f64) })
+}
+
+// Round at the destination precision before putting the value in the f64 carrier.
+pub fn int_to_float(x: i128, is_signed: bool, to: u32) -> f64 {
+    if to == types.F32 {
+        return if is_signed { x as f32 as f64 } else { x as u128 as f32 as f64 }
+    }
+    if is_signed { x as f64 } else { x as u128 as f64 }
+}
+
+// The host casts truncate and saturate. Clamp again for narrower integer types.
+pub fn float_to_int(f: f64, i: types.IntTy) -> i128 {
+    if i.bits == 128 {
+        return if i.signed { f as i128 } else { f as u128 as i128 }
+    }
+    if i.signed {
+        let hi = (1 as i128 << (i.bits - 1)) - 1
+        let lo = 0 - hi - 1
+        return max(lo, min(hi, f as i64 as i128))
+    }
+    min(f as u64 as i128, (1 as i128 << i.bits) - 1)
+}
+
+impl Interpreter {
+    pub fn new(profile: bool) -> Interpreter {
+        Interpreter { memory: Vec(Allocation).new(), used: 0, steps: 0,
+            max_depth: 0, trace_notes: 0, profile, current: 0, costs: Vec(Cost).new(),
+            drops: Map(u32, u32).new() }
+    }
+
+    fn tick(inout self, span: Span) -> Result((), Diag) {
+        if self.steps >= MAX_STEPS { return Err(error(
+            span,
+            "compile-time evaluation exceeded its step limit"
+        )) }
+        self.steps += 1
+        if self.profile { self.costs[self.current].steps += 1 }
+        Ok(())
+    }
+
+    fn alloc(inout self, n: u64, readonly: bool, span: Span) -> Result(u64, Diag) {
+        if n > MAX_MEMORY || self.used > MAX_MEMORY - n || self.memory.len() >= MAX_ALLOCATIONS {
+            return Err(error(span, "compile-time evaluation exceeded its memory limit"))
+        }
+        // Reserve a distinct one-past address, even for a zero-size allocation.
+        // MAX_MEMORY + 16 * MAX_ALLOCATIONS fits comfortably in 32 bits.
+        let base32 = FIRST_ADDR32 + types.round_up(self.used, 16) + self.memory.len() as u64 * 16
+        self.used += n
+        if self.profile {
+            self.costs[self.current].bytes += n
+            self.costs[self.current].allocations += 1
+        }
+        var initialized = Vec(bool).new()
+        var pointers = Vec(bool).new()
+        for _ in 0..n as i64 { initialized.push(false); pointers.push(false) }
+        self.memory.push(Allocation {
+            bytes: zero(n),
+            initialized: initialized,
+            pointers: pointers,
+            base32: base32 as u32,
+            live: true,
+            readonly: readonly,
+            heap: false
+        })
+        Ok((self.memory.len() as u64) << 32)
+    }
+
+    // Interpreter addresses carry an allocation number and an offset. A
+    // 64-bit pointer holds both directly. For a 32-bit pointer, translate
+    // only when storing or loading it, leaving bounds and lifetime checks
+    // relative to the original allocation even for pointer arithmetic.
+    fn pointer(self, addr: u64, size: u64, span: Span) -> Result(Value, Diag) {
+        if size == 8 { return Ok(integer(addr as u128, size)) }
+        let id = (addr >> 32) as i64 - 1
+        if id < 0 {
+            if addr >= FIRST_ADDR32 {
+                return Err(error(span, "invalid pointer during compile-time evaluation"))
+            }
+            return Ok(integer(addr as u128, size))
+        }
+        self.check(addr, 0, false, span)?
+        let packed = self.memory[id].base32 as u64 + (addr & 0xffffffff)
+        Ok(integer(packed as u128, size))
+    }
+
+    fn address(self, v: Value, span: Span) -> Result(u64, Diag) {
+        let packed = bits(v, span)? as u64
+        if v.len() == 8 || packed < FIRST_ADDR32 { return Ok(packed) }
+        var lo = 0
+        var hi = self.memory.len()
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if self.memory[mid].base32 as u64 <= packed { lo = mid + 1 } else { hi = mid }
+        }
+        if lo == 0 { return Err(error(span, "invalid pointer during compile-time evaluation")) }
+        let off = packed - self.memory[lo - 1].base32 as u64
+        Ok((lo as u64 << 32) | off)
+    }
+
+    fn check(self, addr: u64, n: u64, write: bool, span: Span) -> Result((), Diag) {
+        let id = (addr >> 32) as i64 - 1
+        let off = addr & 0xffffffff
+        // An empty access through a null or dangling pointer, such as an
+        // empty `Vec`'s, touches no memory.
+        if n == 0 && id < 0 { return Ok(()) }
+        if id < 0 || id >= self.memory.len() { return Err(error(
+            span,
+            "invalid pointer during compile-time evaluation"
+        )) }
+        let a = self.memory[id]
+        if !a.live { return Err(error(
+            span,
+            "compile-time evaluation accessed a value outside its lifetime"
+        )) }
+        if off > a.bytes.len() as u64 || n > a.bytes.len() as u64 - off {
+            return Err(error(span, "out-of-bounds memory access during compile-time evaluation"))
+        }
+        if write && a.readonly { return Err(error(
+            span,
+            "cannot change constant memory during compile-time evaluation"
+        )) }
+        Ok(())
+    }
+
+    fn read(self, addr: u64, n: u64, span: Span) -> Result(Value, Diag) {
+        self.check(addr, n, false, span)?
+        if n == 0 { return Ok(Value.new()) }
+        Ok(part(self.memory[(addr >> 32) as i64 - 1].bytes, addr & 0xffffffff, n))
+    }
+
+    fn write(inout self, addr: u64, v: Value, span: Span) -> Result((), Diag) {
+        self.check(addr, v.len() as u64, true, span)?
+        if v.len() == 0 { return Ok(()) }
+        let id = (addr >> 32) as i64 - 1
+        let off = (addr & 0xffffffff) as i64
+        put(&self.memory[id].bytes, off as u64, v)
+        for i in 0..v.len() {
+            self.memory[id].initialized[off + i] = true
+            self.memory[id].pointers[off + i] = false
+        }
+        Ok(())
+    }
+
+    fn mark_pointer(inout self, addr: u64, n: u64) {
+        let id = (addr >> 32) as i64 - 1
+        let off = (addr & 0xffffffff) as i64
+        for i in 0..n as i64 { self.memory[id].pointers[off + i] = true }
+    }
+
+    fn pointer_fields(
+        inout self,
+        inout t: Types,
+        addr: u64,
+        ty: u32,
+        span: Span
+    ) -> Result((), Diag) {
+        self.tick(span)?
+        let k = t.kind(ty).clone()
+        match k {
+            Ptr(_) | Ref(_) | RefMut(_) | FnPtr(_) => self.mark_pointer(addr, t.ptr_size)
+            Str | Slice(_) => self.mark_pointer(addr, t.ptr_size)
+            Closure(_) | Dyn(_) | DynFn(_) => self.mark_pointer(addr, 2 * t.ptr_size)
+            Array(el, n) => {
+                let stride = t.layout(el).size
+                if stride > 0 {
+                    for i in 0..n as i64 {
+                        self.pointer_fields(&t, addr + i as u64 * stride, el, span)?
+                    }
+                }
+            }
+            Adt(_) => match t.variants(ty) {
+                Some(vs) => {
+                    let variants = vs.clone()
+                    let layout = t.enum_layout(ty).1
+                    let tag = bits(self.read(addr, (layout.tag_bits / 8) as u64, span)?, span)?
+                    if tag >= variants.len() as u128 { return Err(error(
+                        span,
+                        "invalid enum tag during compile-time evaluation"
+                    )) }
+                    let fields = variants[tag as i64].fields.clone()
+                    for i, f in fields {
+                        self.pointer_fields(&t, addr + layout.fields[tag as i64][i], f, span)?
+                    }
+                }
+                None => {
+                    let offs = t.field_offsets(ty)
+                    for i, f in t.field_tys(ty) {
+                        self.pointer_fields(&t, addr + offs[i], f, span)?
+                    }
+                }
+            }
+            Tuple(ts) => {
+                let offs = t.field_offsets(ty)
+                for i, f in ts { self.pointer_fields(&t, addr + offs[i], f, span)? }
+            }
+            Lambda(_, e, _) => self.pointer_fields(&t, addr, e, span)?
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn write_typed(
+        inout self,
+        inout t: Types,
+        addr: u64,
+        v: Value,
+        ty: u32,
+        span: Span
+    ) -> Result((), Diag) {
+        self.write(addr, v, span)?
+        self.pointer_fields(&t, addr, ty, span)
+    }
+
+    fn validate(inout self, inout t: Types, addr: u64, ty: u32, span: Span) -> Result((), Diag) {
+        self.tick(span)?
+        let size = t.layout(ty).size
+        self.check(addr, size, false, span)?
+        if size == 0 { return Ok(()) }
+        let k = t.kind(ty).clone()
+        match k {
+            Tuple(ts) => {
+                let offs = t.field_offsets(ty)
+                for i, f in ts { self.validate(&t, addr + offs[i], f, span)? }
+                return Ok(())
+            }
+            Lambda(_, e, _) => return self.validate(&t, addr, e, span)
+            Array(el, n) => {
+                let stride = t.layout(el).size
+                if stride > 0 {
+                    for i in 0..n as i64 { self.validate(&t, addr + i as u64 * stride, el, span)? }
+                }
+                return Ok(())
+            }
+            Adt(_) => {
+                let offs = t.field_offsets(ty)
+                match t.variants(ty) {
+                    Some(vs) => {
+                        let fields = vs.clone()
+                        let layout = t.enum_layout(ty).1
+                        self.validate(&t, addr, if layout.tag_bits == 8 {
+                            types.U8
+                        } else { types.U32 }, span)?
+                        let tag = bits(self.read(addr, (layout.tag_bits / 8) as u64, span)?, span)?
+                        if tag >= fields.len() as u128 { return Err(error(
+                            span,
+                            "invalid enum tag during compile-time evaluation"
+                        )) }
+                        for i, f in fields[tag as i64].fields {
+                            self.validate(&t, addr + layout.fields[tag as i64][i], f, span)?
+                        }
+                    }
+                    None => {
+                        for i, f in t.field_tys(ty) { self.validate(&t, addr + offs[i], f, span)? }
+                    }
+                }
+                return Ok(())
+            }
+            _ => {}
+        }
+        let id = (addr >> 32) as i64 - 1
+        let off = (addr & 0xffffffff) as i64
+        let opaque = match t.kind(ty) { Int(_) | Float(_) | Bool => true, _ => false }
+        for i in 0..size as i64 {
+            if !self.memory[id].initialized[off +
+                i] { return Err(error(
+                    span,
+                    "uninitialized memory during compile-time evaluation"
+                )) }
+            if opaque && self.memory[id].pointers[off +
+                i] { return Err(error(
+                    span,
+                    "a compile-time pointer cannot be read as scalar bytes"
+                )) }
+        }
+        if ty == types.BOOL && self.memory[id].bytes[off] > 1 { return Err(error(
+            span,
+            "invalid bool during compile-time evaluation"
+        )) }
+        Ok(())
+    }
+
+    fn read_typed(
+        inout self,
+        inout t: Types,
+        addr: u64,
+        ty: u32,
+        span: Span
+    ) -> Result(Value, Diag) {
+        self.validate(&t, addr, ty, span)?
+        self.read(addr, t.layout(ty).size, span)
+    }
+
+    fn constant_view(self, addr: u64, len: i64, size: u64, span: Span) -> Result(Value, Diag) {
+        let ptr = self.pointer(addr, size, span)?
+        var v = zero(types.VIEW_LEN_OFFSET + 8)
+        put(&v, 0, ptr)
+        put(&v, types.VIEW_LEN_OFFSET, integer(len as u128, 8))
+        Ok(v)
+    }
+
+    fn constant(inout self, inout t: Types, c: Const, ty: u32, span: Span) -> Result(Value, Diag) {
+        let n = sema.checked_layout(&t, ty, span)?.size
+        if n > MAX_MEMORY {
+            return Err(error(span, "compile-time evaluation exceeded its memory limit"))
+        }
+        Ok(match c {
+            Int(v, _) => integer(v as u128, n)
+            Float(v, ct) => float_bytes(v, ct)
+            Bool(b) => integer(if b { 1 } else { 0 }, 1)
+            Zst(_) | Zeroed(_) | Null(_) => zero(n)
+            Bytes(b, _) => b.clone()
+            Fn(f) => integer(f as u128 + 1, t.ptr_size)
+            Str(s) => {
+                let addr = self.alloc(s.len() as u64, false, span)?
+                var data = Value.new()
+                for b in s.as_str() { data.push(b) }
+                self.write(addr, data, span)?
+                self.memory[(addr >> 32) as i64 - 1].readonly = true
+                self.constant_view(addr, s.len(), t.ptr_size, span)?
+            }
+            Slice(b, len, _) => {
+                let addr = self.alloc(b.len() as u64, false, span)?
+                self.write(addr, b.clone(), span)?
+                self.memory[(addr >> 32) as i64 - 1].readonly = true
+                self.constant_view(addr, len, t.ptr_size, span)?
+            }
+            Vtable(fs) => {
+                let addr = self.alloc(fs.len() as u64 * t.ptr_size, false, span)?
+                var data = Value.new()
+                for f in fs { for b in integer(f as u128 + 1, t.ptr_size) { data.push(b) } }
+                self.write(addr, data, span)?
+                self.mark_pointer(addr, fs.len() as u64 * t.ptr_size)
+                self.memory[(addr >> 32) as i64 - 1].readonly = true
+                self.pointer(addr, t.ptr_size, span)?
+            }
+            Static(_, _) => return Err(error(
+                span,
+                "statics cannot be accessed during compile-time evaluation"
+            ))
+        })
+    }
+
+    fn place(
+        inout self,
+        inout t: Types,
+        body: mir.Body,
+        fr: Frame,
+        p: mir.Place,
+        span: Span
+    ) -> Result((u64, u32), Diag) {
+        var addr = fr.locals[p.local as i64]
+        var ty = body.locals[p.local as i64].ty
+        var variant: Option(u32) = None
+        for pr in p.proj {
+            match pr {
+                Deref => {
+                    let ptr = self.read_typed(&t, addr, ty, span)?
+                    addr = self.address(ptr, span)?
+                    ty = t.pointee(ty).unwrap()
+                    // A pointer itself can have a layout before its pointee does.
+                    sema.checked_layout(&t, ty, span)?
+                    variant = None
+                }
+                Variant(v) => variant = Some(v)
+                Field(i) => {
+                    match variant {
+                        Some(v) => {
+                            let layout = t.enum_layout(ty).1
+                            addr += layout.fields[v as i64][i as i64]
+                            ty = t.variants(ty).unwrap()[v as i64].fields[i as i64]
+                            variant = None
+                        }
+                        None => {
+                            let offs = t.field_offsets(ty)
+                            addr += offs[i as i64]
+                            ty = match t.kind(ty) {
+                                Str | Slice(_) | Closure(_) => view_field(t, ty, i)
+                                _ => t.field_tys(ty)[i as i64]
+                            }
+                        }
+                    }
+                }
+                WorldBuffer => ty = t.world_storage(ty)
+                WorldElem(l) => {
+                    let id_ty = body.locals[l as i64].ty
+                    let id = self.read_typed(&t, fr.locals[l as i64], id_ty, span)?
+                    let index = bits(id, span)? as u64
+                    let data = self.address(self.read(addr, t.ptr_size, span)?, span)?
+                    ty = t.world_element(ty)
+                    let stride = t.layout(ty).size
+                    if stride != 0 {
+                        let (offset, overflow) = overflowing_mul(index, stride)
+                        let (element, wrapped) = overflowing_add(data, offset)
+                        if overflow || wrapped {
+                            return Err(error(span, "invalid world element address"))
+                        }
+                        self.check(element, stride, false, span)?
+                        addr = element
+                    } else {
+                        addr = data
+                    }
+                }
+                Index(l) => {
+                    let it = body.locals[l as i64].ty
+                    let iv = self.read_typed(&t, fr.locals[l as i64], it, span)?
+                    let index = signed(t, bits(iv, span)?, it)
+                    match t.kind(ty) {
+                        Array(el, len) => {
+                            if index < 0 || index as u128 >= len as u128 { return Err(error(
+                                span,
+                                "array index out of bounds during compile-time evaluation"
+                            )) }
+                            ty = el
+                        }
+                        _ => return Err(error(
+                            span,
+                            "invalid array projection during compile-time evaluation"
+                        ))
+                    }
+                    addr += index as u64 * t.layout(ty).size
+                }
+            }
+        }
+        Ok((addr, ty))
+    }
+
+    fn operand_ty(t: Types, body: mir.Body, p: mir.Place) -> u32 {
+        var ty = body.locals[p.local as i64].ty
+        var variant: Option(u32) = None
+        for pr in p.proj {
+            match pr {
+                Deref => ty = t.pointee(ty).unwrap()
+                Variant(v) => variant = Some(v)
+                WorldElem(_) => ty = t.world_element(ty)
+                WorldBuffer => ty = t.world_storage(ty)
+                Index(_) => match t.kind(ty) { Array(el, _) => ty = el, _ => {} }
+                Field(i) => {
+                    ty = match variant {
+                        Some(v) => t.variants(ty).unwrap()[v as i64].fields[i as i64]
+                        None => match t.kind(ty) {
+                            Str | Slice(_) | Closure(_) => view_field(t, ty, i)
+                            _ => t.field_tys(ty)[i as i64]
+                        }
+                    }
+                    variant = None
+                }
+            }
+        }
+        ty
+    }
+
+    fn op_ty(t: Types, body: mir.Body, o: mir.Operand) -> u32 {
+        match o {
+            Copy(p) => Interpreter.operand_ty(t, body, p)
+            Move(p) => Interpreter.operand_ty(t, body, p)
+            Const(c) => match c {
+                Int(_, ty) => ty
+                Float(_, ty) => ty
+                Zst(ty) => ty
+                Null(ty) => ty
+                Zeroed(ty) => ty
+                Bytes(_, ty) => ty
+                Slice(_, _, ty) => ty
+                Vtable(_) => types.BYTES
+                Static(_, ty) => ty
+                Bool(_) => types.BOOL
+                Str(_) => types.STR
+                // The function's interpreter ID is an opaque target pointer.
+                Fn(_) => types.BYTES
+            }
+        }
+    }
+
+    fn operand(
+        inout self,
+        inout t: Types,
+        body: mir.Body,
+        fr: Frame,
+        o: mir.Operand,
+        span: Span
+    ) -> Result(Value, Diag) {
+        match o {
+            Copy(p) => {
+                let (addr, ty) = self.place(&t, body, fr, p, span)?
+                self.read_typed(&t, addr, ty, span)
+            }
+            Move(p) => {
+                let (addr, ty) = self.place(&t, body, fr, p, span)?
+                self.read_typed(&t, addr, ty, span)
+            }
+            Const(c) => self.constant(&t, c, Interpreter.op_ty(t, body, o), span)
+        }
+    }
+
+    fn scalar_const(t: Types, v: Value, ty: u32, span: Span) -> Result(Const, Diag) {
+        Ok(match t.kind(ty) {
+            Float(_) => Const.Float(float_value(v, ty, span)?, ty)
+            Bool => Const.Bool(bits(v, span)? != 0)
+            _ => Const.Int(signed(t, bits(v, span)?, ty), ty)
+        })
+    }
+
+    fn binary(
+        inout self,
+        inout t: Types,
+        op: lex.Op,
+        a: Value,
+        b: Value,
+        ty: u32,
+        out_ty: u32,
+        checked: bool,
+        span: Span
+    ) -> Result(Value, Diag) {
+        if t.is_float(ty) {
+            let x = float_value(a, ty, span)?
+            let y = float_value(b, ty, span)?
+            return Ok(match op {
+                Add => float_bytes(x + y, ty)
+                Sub => float_bytes(x - y, ty)
+                Mul => float_bytes(x * y, ty)
+                Div => float_bytes(x / y, ty)
+                Rem => float_bytes(x % y, ty)
+                Eq => integer(if x == y { 1 } else { 0 }, 1)
+                Ne => integer(if x != y { 1 } else { 0 }, 1)
+                Lt => integer(if x < y { 1 } else { 0 }, 1)
+                Le => integer(if x <= y { 1 } else { 0 }, 1)
+                Gt => integer(if x > y { 1 } else { 0 }, 1)
+                Ge => integer(if x >= y { 1 } else { 0 }, 1)
+                _ => return Err(error(
+                    span,
+                    "unsupported float operation during compile-time evaluation"
+                ))
+            })
+        }
+        let x = bits(a, span)?
+        let y = bits(b, span)?
+        let result = scalar_binary(t, op, x, y, ty, checked, span)?
+        Ok(integer(result, t.layout(out_ty).size))
+    }
+
+    fn cast(
+        inout self,
+        inout t: Types,
+        v: Value,
+        from: u32,
+        to: u32,
+        span: Span
+    ) -> Result(Value, Diag) {
+        let n = t.layout(to).size
+        let from_pointer = match t.kind(from) {
+            Ptr(_) | Ref(_) | RefMut(_) | FnPtr(_) => true
+            _ => false
+        }
+        if from_pointer && t.is_int(to) && bits(v, span)? != 0 {
+            return Err(error(span, "a compile-time pointer cannot be converted to an integer"))
+        }
+        if t.is_float(from) {
+            let f = float_value(v, from, span)?
+            if t.is_float(to) { return Ok(float_bytes(f, to)) }
+            return Ok(integer(float_to_int(f, t.int(to).unwrap()) as u128, n))
+        }
+        let x = bits(v, span)?
+        if t.is_float(to) {
+            let is_signed = match t.int(from) { Some(i) => i.signed, None => false }
+            return Ok(float_bytes(int_to_float(signed(t, x, from), is_signed, to), to))
+        }
+        Ok(integer(signed(t, x, from) as u128, n))
+    }
+
+    fn rvalue(
+        inout self,
+        inout t: Types,
+        body: mir.Body,
+        fr: Frame,
+        rv: mir.Rvalue,
+        ty: u32,
+        checked: bool,
+        span: Span
+    ) -> Result(Value, Diag) {
+        match rv {
+            Use(o) => self.operand(&t, body, fr, o, span)
+            Ref(p) | RefMut(p) | Addr(p) => {
+                let (addr, _) = self.place(&t, body, fr, p, span)?
+                self.pointer(addr, t.ptr_size, span)
+            }
+            Bin(op, a, b) => {
+                let at = Interpreter.op_ty(t, body, a)
+                let av = self.operand(&t, body, fr, a, span)?
+                let bv = self.operand(&t, body, fr, b, span)?
+                self.binary(&t, op, av, bv, at, ty, checked, span)
+            }
+            Un(op, a) => {
+                let av = self.operand(&t, body, fr, a, span)?
+                if t.is_float(ty) { return Ok(float_bytes(-float_value(av, ty, span)?, ty)) }
+                let x = bits(av, span)?
+                var v = !x
+                match op {
+                    Neg => {
+                        let width = t.int(ty).unwrap().bits
+                        if checked && x == (1 as u128 << (width - 1)) { return Err(error(
+                            span,
+                            "the result overflows its type"
+                        )) }
+                        v = 0 -% x
+                    }
+                    Not => { if ty == types.BOOL { v = if x == 0 { 1 } else { 0 } } }
+                }
+                Ok(integer(v, t.layout(ty).size))
+            }
+            Cast(a, to, kind) => {
+                let from = Interpreter.op_ty(t, body, a)
+                let av = self.operand(&t, body, fr, a, span)?
+                match kind {
+                    MintWorldId => Ok(av)
+                    _ => self.cast(&t, av, from, to, span)
+                }
+            }
+            Aggregate(agg, os) => {
+                let size = t.layout(ty).size
+                if size > MAX_MEMORY { return Err(error(
+                    span,
+                    "compile-time evaluation exceeded its memory limit"
+                )) }
+                var out = zero(size)
+                var offs = Vec(u64).new()
+                match agg {
+                    Array(_) => {
+                        let el = match t.kind(ty) { Array(el, _) => el, _ => types.UNIT }
+                        let stride = t.layout(el).size
+                        for i in 0..os.len() { offs.push(i as u64 * stride) }
+                    }
+                    Variant(_, v) => {
+                        let layout = t.enum_layout(ty).1
+                        put(&out, 0, integer(v as u128, (layout.tag_bits / 8) as u64))
+                        offs = layout.fields[v as i64].clone()
+                    }
+                    _ => offs = t.field_offsets(ty)
+                }
+                for i, o in os { put(&out, offs[i], self.operand(&t, body, fr, o, span)?) }
+                Ok(out)
+            }
+            Discriminant(p) => {
+                let (addr, pt) = self.place(&t, body, fr, p, span)?
+                let n = (t.enum_layout(pt).1.tag_bits / 8) as u64
+                Ok(integer(bits(self.read(addr, n, span)?, span)?, t.layout(ty).size))
+            }
+            Offset(a, b) => {
+                let at = Interpreter.op_ty(t, body, a)
+                let bt = Interpreter.op_ty(t, body, b)
+                let av = self.operand(&t, body, fr, a, span)?
+                let bv = self.operand(&t, body, fr, b, span)?
+                let addr = self.address(av, span)?
+                let index = signed(t, bits(bv, span)?, bt)
+                let elem = t.pointee(at).unwrap()
+                let stride = sema.checked_layout(&t, elem, span)?.size
+                let off = (addr & 0xffffffff) as i128 + index * stride as i128
+                if off < 0 || off > 0xffffffff { return Err(error(
+                    span,
+                    "invalid pointer offset during compile-time evaluation"
+                )) }
+                let next = (addr & 0xffffffff00000000) | off as u64
+                self.check(next, 0, false, span)?
+                self.pointer(next, t.ptr_size, span)
+            }
+            Repeat(a, n) => {
+                let av = self.operand(&t, body, fr, a, span)?
+                if av.len() == 0 { return Ok(av) }
+                if n > MAX_MEMORY / av.len() as u64 {
+                    return Err(error(span, "compile-time evaluation exceeded its memory limit"))
+                }
+                var out = Value.new()
+                for _ in 0..n as i64 { for b in av { out.push(b) } }
+                Ok(out)
+            }
+        }
+    }
+
+    fn intrinsic(
+        inout self,
+        inout t: Types,
+        i: mir.Intrinsic,
+        args: Vec(Value),
+        span: Span
+    ) -> Result(Value, Diag) {
+        match i {
+            Copy(ty) => {
+                let dst = self.address(args[0], span)?
+                let src = self.address(args[1], span)?
+                let count = bits(args[2], span)?
+                let stride = sema.checked_layout(&t, ty, span)?.size
+                if count > MAX_MEMORY as u128 ||
+                    count * stride as u128 > MAX_MEMORY as u128 { return Err(error(
+                    span,
+                    "compile-time evaluation exceeded its memory limit"
+                )) }
+                let v = self.read(src, count as u64 * stride, span)?
+                var initialized = Vec(bool).new()
+                var pointers = Vec(bool).new()
+                let src_id = (src >> 32) as i64 - 1
+                let src_off = (src & 0xffffffff) as i64
+                for j in 0..v.len() {
+                    initialized.push(self.memory[src_id].initialized[src_off + j])
+                    pointers.push(self.memory[src_id].pointers[src_off + j])
+                }
+                self.write(dst, v, span)?
+                let dst_id = (dst >> 32) as i64 - 1
+                let dst_off = (dst & 0xffffffff) as i64
+                for j in 0..v.len() {
+                    self.memory[dst_id].initialized[dst_off + j] = initialized[j]
+                    self.memory[dst_id].pointers[dst_off + j] = pointers[j]
+                }
+                Ok(Value.new())
+            }
+            Fill => {
+                let dst = self.address(args[0], span)?
+                let byte = bits(args[1], span)? as u8
+                let count = bits(args[2], span)?
+                if count > MAX_MEMORY as u128 { return Err(error(
+                    span,
+                    "compile-time evaluation exceeded its memory limit"
+                )) }
+                var v = zero(count as u64)
+                for j in 0..v.len() { v[j] = byte }
+                self.write(dst, v, span)?
+                Ok(Value.new())
+            }
+            Overflowing(op, ty) => {
+                let x = bits(args[0], span)?
+                let y = bits(args[1], span)?
+                var width: u32 = 64
+                var is_signed = false
+                match t.int(ty) { Some(i) => { width = i.bits; is_signed = i.signed }, None => {} }
+                let a = if is_signed { signed(t, x, ty) } else { x as i128 }
+                let b = if is_signed { signed(t, y, ty) } else { y as i128 }
+                let wrap = if op == lex.Op.Add {
+                    lex.Op.AddWrap
+                } else if op == lex.Op.Sub {
+                    lex.Op.SubWrap
+                } else { lex.Op.MulWrap }
+                let wrapped = match sema.fold_128(wrap, a, b, is_signed, ty, span)?.c {
+                    Int(v, _) => v
+                    _ => 0
+                }
+                // The exact result fits when the checked fold succeeds and
+                // lies within the type's width.
+                var over = false
+                match sema.fold_128(op, a, b, is_signed, ty, span) {
+                    Ok(c) => {
+                        let v = match c.c {
+                            Int(v, _) => v
+                            _ => 0
+                        }
+                        if width < 128 {
+                            if is_signed {
+                                let limit: i128 = 1 << (width - 1)
+                                over = v < 0 - limit || v >= limit
+                            } else {
+                                over = v as u128 >= (1 as u128 << width)
+                            }
+                        }
+                    }
+                    Err(_) => over = true
+                }
+                var parts = Vec(u32).new()
+                parts.push(ty)
+                parts.push(types.BOOL)
+                let pair = t.tuple(parts)
+                var out = zero(t.layout(pair).size)
+                let offs = t.field_offsets(pair)
+                put(&out, offs[0], integer(wrapped as u128, t.layout(ty).size))
+                put(&out, offs[1], integer(if over { 1 } else { 0 }, 1))
+                Ok(out)
+            }
+            // Exact in `f64` for an `f32` too (and `sqrt` correctly
+            // rounded once more), so computed in `f64`.
+            Sqrt(ty) => Ok(float_bytes(sqrt(float_value(args[0], ty, span)?), ty))
+            Floor(ty) => Ok(float_bytes(floor(float_value(args[0], ty, span)?), ty))
+            Ceil(ty) => Ok(float_bytes(ceil(float_value(args[0], ty, span)?), ty))
+            Trunc(ty) => Ok(float_bytes(trunc(float_value(args[0], ty, span)?), ty))
+            Round(ty) => Ok(float_bytes(round(float_value(args[0], ty, span)?), ty))
+            Abs(ty) => {
+                if t.is_float(ty) {
+                    return Ok(float_bytes(abs(float_value(args[0], ty, span)?), ty))
+                }
+                let x = signed(t, bits(args[0], span)?, ty)
+                // `abs` of the most negative value wraps to itself.
+                let size = t.layout(ty).size
+                Ok(integer((if x < 0 { 0 -% x } else { x }) as u128, size))
+            }
+            Copysign(ty) => Ok(float_bytes(
+                copysign(float_value(args[0], ty, span)?, float_value(args[1], ty, span)?),
+                ty
+            ))
+            Trap => Err(error(span, "compile-time evaluation reached a trap"))
+            _ => Err(error(span, "this intrinsic is not available during compile-time evaluation"))
+        }
+    }
+
+    // The allocator's three functions work on interpreter memory, in both
+    // profiles: `alloc_bytes` makes an allocation, `realloc_bytes` moves
+    // one, and `free_bytes` ends its lifetime.
+    fn heap(
+        inout self,
+        inout t: Types,
+        op: u8,
+        args: Vec(Value),
+        span: Span
+    ) -> Result(Value, Diag) {
+        if op == 2 {
+            let p = self.address(args[0], span)?
+            if p == 0 { return Ok(Value.new()) }
+            self.release(p, span)?
+            return Ok(Value.new())
+        }
+        let n = signed(t, bits(args[args.len() - 1], span)?, types.I64)
+        if n < 0 || n as u128 > MAX_MEMORY as u128 { return Err(error(
+            span,
+            "compile-time evaluation exceeded its memory limit"
+        )) }
+        let addr = self.alloc(n as u64, false, span)?
+        self.memory[(addr >> 32) as i64 - 1].heap = true
+        if op == 1 {
+            let old = self.address(args[0], span)?
+            let id = (old >> 32) as i64 - 1
+            self.release(old, span)?
+            let keep = min(n as i64, self.memory[id].bytes.len())
+            let dst = (addr >> 32) as i64 - 1
+            for j in 0..keep {
+                self.memory[dst].bytes[j] = self.memory[id].bytes[j]
+                self.memory[dst].initialized[j] = self.memory[id].initialized[j]
+                self.memory[dst].pointers[j] = self.memory[id].pointers[j]
+            }
+        }
+        self.pointer(addr, t.ptr_size, span)
+    }
+
+    fn release(inout self, addr: u64, span: Span) -> Result((), Diag) {
+        let id = (addr >> 32) as i64 - 1
+        if id < 0 || id >= self.memory.len() || addr & 0xffffffff != 0 || !self.memory[id].heap {
+            return Err(error(span, "compile-time evaluation freed memory it did not allocate"))
+        }
+        if !self.memory[id].live { return Err(error(
+            span,
+            "compile-time evaluation freed memory twice"
+        )) }
+        self.memory[id].live = false
+        Ok(())
+    }
+
+    // Runs a value's destructor, as the code generator's drop glue does:
+    // the type's `drop`, then its parts.
+    fn drop_value(
+        inout self,
+        inout t: Types,
+        fns: Vec(mir.Function),
+        addr: u64,
+        ty: u32,
+        checked: bool,
+        depth: u32,
+        span: Span
+    ) -> Result((), Diag) {
+        if !t.needs_drop(ty) { return Ok(()) }
+        self.tick(span)?
+        var hook: Option(u32) = None
+        match self.drops.get(ty) { Some(f) => hook = Some(f), None => {} }
+        match hook {
+            Some(f) => {
+                var args = Vec(Value).new()
+                args.push(self.pointer(addr, t.ptr_size, span)?)
+                let _ = self.call(&t, fns, f, args, checked, depth + 1, span)?
+            }
+            None => {}
+        }
+        let k = t.kind(ty).clone()
+        match k {
+            Dyn(_) | DynFn(_) => {
+                let data = self.read_typed(&t, addr, types.BYTES, span)?
+                let table = self.read_typed(&t, addr + t.ptr_size, types.BYTES, span)?
+                let vt = self.address(table, span)?
+                let f = bits(self.read(vt, t.ptr_size, span)?, span)?
+                if f == 0 || f > fns.len() as u128 { return Err(error(
+                    span,
+                    "invalid compile-time function pointer"
+                )) }
+                var args = Vec(Value).new()
+                args.push(data)
+                let _ = self.call(&t, fns, f as u32 - 1, args, checked, depth + 1, span)?
+            }
+            Array(el, n) => {
+                let stride = t.layout(el).size
+                for i in 0..n as i64 {
+                    self.drop_value(&t, fns, addr + i as u64 * stride, el, checked, depth, span)?
+                }
+            }
+            Tuple(ts) => {
+                let offs = t.field_offsets(ty)
+                for i, f in ts {
+                    self.drop_value(&t, fns, addr + offs[i], f, checked, depth, span)?
+                }
+            }
+            Lambda(_, e, _) => self.drop_value(&t, fns, addr, e, checked, depth, span)?
+            WorldArena(_, _, storage) => self.drop_value(
+                &t,
+                fns,
+                addr,
+                storage,
+                checked,
+                depth,
+                span
+            )?
+            Adt(_) => match t.variants(ty) {
+                Some(vs) => {
+                    let variants = vs.clone()
+                    let layout = t.enum_layout(ty).1
+                    let tag = bits(self.read(addr, (layout.tag_bits / 8) as u64, span)?, span)?
+                    if tag >= variants.len() as u128 { return Err(error(
+                        span,
+                        "invalid enum tag during compile-time evaluation"
+                    )) }
+                    for i, f in variants[tag as i64].fields {
+                        self.drop_value(&t, fns, addr +
+                            layout.fields[tag as i64][i], f, checked, depth, span)?
+                    }
+                }
+                None => {
+                    let offs = t.field_offsets(ty)
+                    for i, f in t.field_tys(ty) {
+                        self.drop_value(&t, fns, addr + offs[i], f, checked, depth, span)?
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn call(
+        inout self,
+        inout t: Types,
+        fns: Vec(mir.Function),
+        id: u32,
+        args: Vec(Value),
+        checked: bool,
+        depth: u32,
+        span: Span
+    ) -> Result(Value, Diag) {
+        if id as i64 >= fns.len() {
+            return Err(error(span, "invalid compile-time function pointer"))
+        }
+        let f = fns[id as i64]
+        if !f.sig.variadic && args.len() != f.sig.params.len() {
+            return Err(error(span, "incorrect number of arguments in a compile-time call"))
+        }
+        let op = heap_op(f.symbol.as_str())
+        let previous = self.current
+        if self.profile {
+            self.current = id as i64
+            self.costs[self.current].calls += 1
+        }
+        let result = if op < 3 { self.heap(&t, op, args, span) } else { match f.body {
+            Some(body) => self.execute(&t, fns, body, args, checked, depth, span)
+            None => Err(error(span, ("external function `" + f.name.as_str() +
+                "` cannot be called during compile-time evaluation").as_str()))
+        } }
+        self.current = previous
+        match result {
+            Ok(v) => Ok(v)
+            Err(d) => {
+                if self.trace_notes < 8 {
+                    self.trace_notes += 1
+                    return Err(d.note(Some(span), ("in compile-time call to `" +
+                        f.name.as_str() + "`").as_str()))
+                }
+                Err(d)
+            }
+        }
+    }
+
+    fn execute(
+        inout self,
+        inout t: Types,
+        fns: Vec(mir.Function),
+        body: mir.Body,
+        args: Vec(Value),
+        checked: bool,
+        depth: u32,
+        span: Span
+    ) -> Result(Value, Diag) {
+        if depth >= MAX_DEPTH { return Err(error(
+            span,
+            "compile-time evaluation exceeded its call depth limit"
+        )) }
+        self.max_depth = max(self.max_depth, depth + 1)
+        self.tick(span)?
+        var fr = Frame { locals: Vec(u64).new() }
+        // A compile-time expression may run while its enclosing type is
+        // still being defined, before deferred layouts can be completed.
+        for l in body.locals {
+            let size = sema.checked_layout(&t, l.ty, l.span)?.size
+            fr.locals.push(self.alloc(size, false, l.span)?)
+        }
+        for i, arg in args {
+            self.write_typed(&t, fr.locals[i + 1], arg, body.locals[i + 1].ty, span)?
+        }
+        var block: u32 = 0
+        loop {
+            self.tick(span)?
+            let bb = body.blocks[block as i64]
+            for st in bb.stmts {
+                self.tick(span)?
+                match st {
+                    Assign(p, rv, sp) => {
+                        let (addr, ty) = self.place(&t, body, fr, p, sp)?
+                        let v = self.rvalue(&t, body, fr, rv, ty, checked, sp)?
+                        self.write_typed(&t, addr, v, ty, sp)?
+                    }
+                    StorageLive(l) => {
+                        let id = (fr.locals[l as i64] >> 32) as i64 - 1
+                        self.memory[id].live = true
+                        for i in 0..self.memory[id].bytes.len() {
+                            self.memory[id].initialized[i] = false
+                            self.memory[id].pointers[i] = false
+                        }
+                    }
+                    StorageDead(l) => {
+                        self.memory[(fr.locals[l as i64] >> 32) as i64 - 1].live = false
+                    }
+                    Drop(p, sp) => {
+                        let (addr, ty) = self.place(&t, body, fr, p, sp)?
+                        self.drop_value(&t, fns, addr, ty, checked, depth, sp)?
+                    }
+                    Forget(_) | Nop => {}
+                }
+            }
+            match bb.term {
+                Goto(next) => block = next
+                Switch(o, targets, otherwise) => {
+                    let v = bits(self.operand(&t, body, fr, o, span)?, span)?
+                    let ty = Interpreter.op_ty(t, body, o)
+                    let n = signed(t, v, ty)
+                    block = otherwise
+                    for target in targets { if n == target.value { block = target.block; break } }
+                }
+                Return => {
+                    let ret = self.read_typed(&t, fr.locals[0], body.locals[0].ty, span)?
+                    for addr in fr.locals { self.memory[(addr >> 32) as i64 - 1].live = false }
+                    return Ok(ret)
+                }
+                Call(callee, os, dest, next, sp) => {
+                    var values = Vec(Value).new()
+                    // Evaluate the callee before its arguments, and keep
+                    // a closure's environment as its first argument.
+                    var function: Option(u32) = None
+                    match callee {
+                        Fn(f) => function = Some(f)
+                        Ptr(o) => {
+                            let v = bits(self.operand(&t, body, fr, o, sp)?, sp)?
+                            if v == 0 || v > fns.len() as u128 { return Err(error(
+                                sp,
+                                "invalid compile-time function pointer"
+                            )) }
+                            let id = v as u32 - 1
+                            let ty = Interpreter.op_ty(t, body, o)
+                            if !matches_callee(t, ty, fns[id as i64].sig) {
+                                return Err(error(
+                                    sp,
+                                    "incompatible compile-time function pointer signature"
+                                ))
+                            }
+                            function = Some(id)
+                        }
+                        Closure(o) => {
+                            let v = self.operand(&t, body, fr, o, sp)?
+                            let f = bits(part(v, 0, t.ptr_size), sp)?
+                            if f == 0 || f > fns.len() as u128 { return Err(error(
+                                sp,
+                                "invalid compile-time closure"
+                            )) }
+                            let id = f as u32 - 1
+                            let ty = Interpreter.op_ty(t, body, o)
+                            if !matches_callee(t, ty, fns[id as i64].sig) {
+                                return Err(error(sp, "incompatible compile-time closure signature"))
+                            }
+                            function = Some(id)
+                            values.push(part(v, t.ptr_size, t.ptr_size))
+                        }
+                        Intrinsic(_) => {}
+                    }
+                    for o in os { values.push(self.operand(&t, body, fr, o, sp)?) }
+                    let result = match function {
+                        Some(f) => self.call(&t, fns, f, values, checked, depth + 1, sp)?
+                        None => match callee {
+                            Intrinsic(i) => self.intrinsic(&t, i, values, sp)?
+                            _ => return Err(error(sp, "invalid compile-time callee"))
+                        }
+                    }
+                    let (addr, ty) = self.place(&t, body, fr, dest, sp)?
+                    self.write_typed(&t, addr, result, ty, sp)?
+                    block = next
+                }
+                Assert(o, msg, next, sp) => {
+                    if bits(self.operand(&t, body, fr, o, sp)?, sp)? == 0 {
+                        return Err(error(sp, msg.as_str()))
+                    }
+                    block = next
+                }
+                Unreachable | Pending => return Err(error(
+                    span,
+                    "compile-time evaluation reached unreachable code"
+                ))
+            }
+        }
+    }
+
+    pub fn evaluate(
+        inout self,
+        inout t: Types,
+        fns: Vec(mir.Function),
+        sink drops: Map(u32, u32),
+        buffer: Option(Buffer),
+        root: mir.Body,
+        checked: bool,
+        span: Span
+    ) -> Result(sema.TypedConst, Diag) {
+        self.drops = drops
+        if self.profile {
+            for _ in 0..fns.len() + 1 {
+                self.costs.push(Cost { calls: 0, steps: 0, bytes: 0, allocations: 0 })
+            }
+            self.current = fns.len()
+            self.costs[self.current].calls = 1
+        }
+        match self.evaluate_inner(&t, fns, buffer, root, checked, span) {
+            Ok(v) => Ok(v)
+            Err(d) => {
+                var resources = String.from("compile-time resources: ")
+                self.steps.show(&resources)
+                resources.push('/')
+                MAX_STEPS.show(&resources)
+                resources.push_str(" steps, ")
+                self.used.show(&resources)
+                resources.push('/')
+                MAX_MEMORY.show(&resources)
+                resources.push_str(" cumulative allocation bytes, ")
+                self.memory.len().show(&resources)
+                resources.push_str(" allocations, maximum active calls ")
+                self.max_depth.show(&resources)
+                resources.push('/')
+                MAX_DEPTH.show(&resources)
+                Err(d.note(Some(span), "while evaluating this compile-time obligation").note(
+                    None,
+                    resources.as_str()
+                ))
+            }
+        }
+    }
+
+    pub fn report(self, fns: Vec(mir.Function), span: Span, success: bool) -> Report {
+        var functions = Vec(FunctionCost).new()
+        for i, c in self.costs {
+            if c.calls == 0 { continue }
+            let name = if i < fns.len() { fns[i].symbol.clone() } else { String.from("comptime") }
+            let at = if i < fns.len() { fns[i].span } else { span }
+            functions.push(FunctionCost {
+                name,
+                span: at,
+                calls: c.calls,
+                steps: c.steps,
+                bytes: c.bytes,
+                allocations: c.allocations
+            })
+        }
+        Report { span, success, steps: self.steps, bytes: self.used,
+            allocations: self.memory.len() as u64, max_depth: self.max_depth, functions }
+    }
+
+    fn evaluate_inner(
+        inout self,
+        inout t: Types,
+        fns: Vec(mir.Function),
+        buffer: Option(Buffer),
+        root: mir.Body,
+        checked: bool,
+        span: Span
+    ) -> Result(sema.TypedConst, Diag) {
+        let ty = root.locals[0].ty
+        let v = self.execute(&t, fns, root, Vec(Value).new(), checked, 0, span)?
+        match buffer {
+            Some(b) => return self.persist_buffer(&t, v, b, span)
+            None => {}
+        }
+        match t.kind(ty) {
+            Slice(el) => return self.persist_buffer(
+                &t,
+                v,
+                Buffer { ptr: 0, len: types.VIEW_LEN_OFFSET, elem: el, view: ty },
+                span
+            )
+            Str => return self.persist_buffer(
+                &t,
+                v,
+                Buffer { ptr: 0, len: types.VIEW_LEN_OFFSET, elem: types.U8, view: ty },
+                span
+            )
+            _ => {}
+        }
+        let c = match t.kind(ty) {
+            Int(_) | Float(_) | Bool => Interpreter.scalar_const(t, v, ty, span)?
+            _ => {
+                if !persistable(t, ty) { return Err(error(
+                    span,
+                    "this compile-time result contains a pointer, borrow or owned value"
+                )) }
+                if t.layout(ty).size == 0 { Const.Zst(ty) } else { Const.Bytes(v, ty) }
+            }
+        }
+        Ok(sema.TypedConst { c: c, ty: ty })
+    }
+
+    // The elements a `str`, slice, `String` or `Vec` result refers to,
+    // copied into a constant view. Whether the result still owns them
+    // does not matter: the interpreter's memory is discarded.
+    fn persist_buffer(
+        inout self,
+        inout t: Types,
+        v: Value,
+        b: Buffer,
+        span: Span
+    ) -> Result(sema.TypedConst, Diag) {
+        let addr = self.address(part(v, b.ptr, t.ptr_size), span)?
+        let len = signed(t, bits(part(v, b.len, 8), span)?, types.I64)
+        if len < 0 || len > MAX_MEMORY as i128 { return Err(error(
+            span,
+            "invalid compile-time length"
+        )) }
+        if !persistable(t, b.elem) { return Err(error(
+            span,
+            "the elements of this compile-time result contain a pointer, borrow or owned value"
+        )) }
+        let size = sema.checked_layout(&t, b.elem, span)?.size
+        if size > 0 && len as u64 > MAX_MEMORY / size {
+            return Err(error(span, "compile-time evaluation exceeded its memory limit"))
+        }
+        for j in 0..len as i64 { self.validate(&t, addr + j as u64 * size, b.elem, span)? }
+        let data = self.read(addr, len as u64 * size, span)?
+        if b.view == types.STR {
+            var s = String.new()
+            for x in data { s.push(x) }
+            return Ok(sema.TypedConst { c: Const.Str(s), ty: types.STR })
+        }
+        Ok(sema.TypedConst { c: Const.Slice(data, len as i64, b.view), ty: b.view })
+    }
+}
+
+#[test]
+fn interpreter_pointer_widths() {
+    let span = Span.new(0, 0, 0)
+    for bytes in [4 as u64, 8 as u64] {
+        var vm = Interpreter.new(false)
+        var t = Types.with_ptr_size(bytes)
+        let a = vm.alloc(17, false, span).unwrap()
+        let b = vm.alloc(0, false, span).unwrap()
+        let c = vm.alloc(3, false, span).unwrap()
+        for addr in [0 as u64, 16 as u64, a, a + 16, a + 17, b, c] {
+            let p = vm.pointer(addr, bytes, span).unwrap()
+            assert(p.len() as u64 == bytes, "pointer width")
+            assert(vm.address(p, span).unwrap() == addr, "preserve allocation and offset")
+        }
+        let past = vm.pointer(a + 17, bytes, span).unwrap()
+        let addr = vm.address(past, span).unwrap()
+        assert(vm.read(addr, 1, span).is_err(), "one-past pointer is out of bounds")
+        let s = vm.constant(&t, Const.Str("abc".to_string()), types.STR, span).unwrap()
+        assert(s.len() == 16 && bits(part(s, 8, 8), span).unwrap() == 3, "i64 string length")
+        let p = vm.address(part(s, 0, bytes), span).unwrap()
+        assert(vm.read(p + 1, 1, span).unwrap()[0] == 'b', "string data address")
+        assert(vm.write(p, zero(1), span).is_err(), "constant remains read-only")
+    }
+}
+
+// Costs are exclusive to the currently executing function. Calls into the
+// allocator are included, and retained local/heap storage is cumulative.
+pub fn report_json(
+    reports: Vec(Report),
+    sources: diag.Sources,
+    target: str,
+    checked: bool
+) -> String {
+    var out = String.from("{\"version\":1,\"target\":")
+    diag.json_string(&out, target)
+    out.push_str(",\"checked_arithmetic\":")
+    checked.show(&out)
+    out.push_str(",\"limits\":{\"steps\":")
+    MAX_STEPS.show(&out)
+    out.push_str(",\"allocation_bytes\":")
+    MAX_MEMORY.show(&out)
+    out.push_str(",\"allocations\":")
+    MAX_ALLOCATIONS.show(&out)
+    out.push_str(",\"active_calls\":")
+    MAX_DEPTH.show(&out)
+    out.push_str("},\"evaluations\":[")
+    for i, r in reports {
+        if i > 0 { out.push(',') }
+        out.push_str("{\"span\":")
+        sources.json_span(&out, r.span)
+        out.push_str(",\"success\":")
+        r.success.show(&out)
+        json_cost(&out, r.steps, r.bytes, r.allocations)
+        out.push_str(",\"max_active_calls\":")
+        r.max_depth.show(&out)
+        out.push_str(",\"functions\":[")
+        for j, f in r.functions {
+            if j > 0 { out.push(',') }
+            out.push_str("{\"name\":")
+            diag.json_string(&out, f.name.as_str())
+            out.push_str(",\"span\":")
+            sources.json_span(&out, f.span)
+            out.push_str(",\"calls\":")
+            f.calls.show(&out)
+            json_cost(&out, f.steps, f.bytes, f.allocations)
+            out.push('}')
+        }
+        out.push_str("]}")
+    }
+    out.push_str("]}\n")
+    out
+}
+
+fn json_cost(inout out: String, steps: u64, bytes: u64, allocations: u64) {
+    out.push_str(",\"steps\":")
+    steps.show(&out)
+    out.push_str(",\"allocation_bytes\":")
+    bytes.show(&out)
+    out.push_str(",\"allocations\":")
+    allocations.show(&out)
+}
+
+// Which allocator function a symbol names: 0 alloc, 1 realloc, 2 free,
+// 3 none.
+fn heap_op(symbol: str) -> u8 {
+    if !symbol.starts_with("std.sys.") { return 3 }
+    if symbol.starts_with("std.sys.alloc_bytes.") { return 0 }
+    if symbol.starts_with("std.sys.realloc_bytes.") { return 1 }
+    if symbol.starts_with("std.sys.free_bytes.") { return 2 }
+    3
+}
+
+// Bytes can become a runtime constant only when they contain no addresses
+// in the interpreter's memory. Strings have a separate static-byte path.
+fn persistable(t: Types, ty: u32) -> bool {
+    match t.kind(ty) {
+        Int(_) | Float(_) | Bool | Never => true
+        Tuple(ts) => { for el in ts { if !persistable(t, el) { return false } }; true }
+        Lambda(_, e, _) => persistable(t, e)
+        Array(el, _) => persistable(t, el)
+        Adt(i) => {
+            if t.adts[i as i64].has_drop { return false }
+            match t.adts[i as i64].body {
+                Struct(fs) => { for f in fs { if !persistable(t, f.ty) { return false } }; true }
+                Enum(vs) => {
+                    for v in vs {
+                        for f in v.fields {
+                            if !persistable(t, f) { return false }
+                        }
+                    }
+                    true
+                }
+                Pending => false
+            }
+        }
+        _ => false
+    }
+}
+
+// The types with a `Drop` impl that dropping a value of type ty runs:
+// it, and those of its parts.
+fn drop_parts(inout t: Types, ty: u32, inout out: Vec(u32)) {
+    if !t.needs_drop(ty) { return }
+    let k = t.kind(ty).clone()
+    match k {
+        Array(el, _) => drop_parts(&t, el, &out)
+        Tuple(ts) => { for f in ts { drop_parts(&t, f, &out) } }
+        Lambda(_, e, _) => drop_parts(&t, e, &out)
+        WorldArena(_, _, storage) => drop_parts(&t, storage, &out)
+        Adt(i) => {
+            if t.adts[i as i64].has_drop {
+                for x in out { if x == ty { return } }
+                out.push(ty)
+            }
+            match t.variants(ty) {
+                Some(vs) => {
+                    let variants = vs.clone()
+                    for v in variants { for f in v.fields { drop_parts(&t, f, &out) } }
+                }
+                None => { for f in t.field_tys(ty) { drop_parts(&t, f, &out) } }
+            }
+        }
+        _ => {}
+    }
+}
+
+// The types whose `Drop` impls the body's drops may run.
+pub fn drop_types(inout t: Types, body: mir.Body) -> Vec(u32) {
+    var out = Vec(u32).new()
+    for bb in body.blocks {
+        for st in bb.stmts {
+            match st {
+                Drop(p, _) => drop_parts(&t, Interpreter.operand_ty(t, body, p), &out)
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+fn operand_functions(o: mir.Operand, inout ids: Vec(u32)) {
+    match o {
+        Const(Fn(f)) => ids.push(f)
+        Const(Vtable(fs)) => { for f in fs { ids.push(f) } }
+        _ => {}
+    }
+}
+
+pub fn function_ids(body: mir.Body) -> Vec(u32) {
+    var ids = Vec(u32).new()
+    for bb in body.blocks {
+        for st in bb.stmts {
+            match st {
+                Assign(_, rv, _) => match rv {
+                    Use(o) => operand_functions(o, &ids)
+                    Un(_, o) => operand_functions(o, &ids)
+                    Cast(o, _, _) => operand_functions(o, &ids)
+                    Repeat(o, _) => operand_functions(o, &ids)
+                    Bin(_, a, b) => { operand_functions(a, &ids); operand_functions(b, &ids) }
+                    Offset(a, b) => { operand_functions(a, &ids); operand_functions(b, &ids) }
+                    Aggregate(_, os) => { for o in os { operand_functions(o, &ids) } }
+                    _ => {}
+                }
+                _ => {}
+            }
+        }
+        match bb.term {
+            Call(c, os, _, _, _) => {
+                match c {
+                    Fn(f) => ids.push(f)
+                    Ptr(o) => operand_functions(o, &ids)
+                    Closure(o) => operand_functions(o, &ids)
+                    _ => {}
+                }
+                for o in os { operand_functions(o, &ids) }
+            }
+            Switch(o, _, _) => operand_functions(o, &ids)
+            Assert(o, _, _, _) => operand_functions(o, &ids)
+            _ => {}
+        }
+    }
+    ids
+}

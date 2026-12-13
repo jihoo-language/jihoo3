@@ -1,0 +1,5065 @@
+// Sema: names, types, generic instances, and lowering to MIR, in one pass
+// over each function instance. Generic code is checked per instance, as in
+// Zig: an instance is a declaration and its compile-time arguments.
+//
+// The Rust compiler's `sema/mod.rs` and `sema/consts.rs`. Where Rust's
+// `Sema<'a>` borrows the syntax tree, this one points into it (see `at`).
+// Maps keyed by compile-time arguments use a text key (`inst_key`), where
+// Rust hashes them.
+
+import std.mem
+import check
+import interp
+import ast
+import body
+import diag
+import adjoint
+import erasure
+import divisor
+import history
+import lex
+import load
+import mir
+import suggest
+import target
+import types
+import type_family
+import worlds
+
+type Diag = diag.Diag
+type Span = diag.Span
+type Op = lex.Op
+type Types = types.Types
+type TyKind = types.TyKind
+type Const = mir.Const
+
+// Impl numbers that stand for impls the compiler provides: of marker
+// traits (`Plain`, `Int`, ...), and `#[derive]`d ones.
+pub const BUILTIN_IMPL: u32 = 4294967294
+pub const DERIVED_IMPL: u32 = 4294967295
+
+pub const COMPLETION_FIELD: str = "__jihoo_completion_receiver"
+
+// A compile-time value: a generic argument or a constant.
+pub enum CVal {
+    World(u32)
+    Type(u32)
+    Int(i128)
+    // Unsigned integers too large to be represented by Int.
+    UintHigh(u128)
+    Bool(bool)
+    // A closure passed to a `comptime` parameter: its lifted function and
+    // its environment's type.
+    Lambda(u32, u32)
+    // A named function, independent of any runtime environment.
+    Function(u32)
+}
+
+impl Clone for CVal {
+    fn clone(self) -> CVal {
+        match self {
+            World(w) => CVal.World(w)
+            Type(t) => CVal.Type(t)
+            Int(i) => CVal.Int(i)
+            UintHigh(i) => CVal.UintHigh(i)
+            Bool(b) => CVal.Bool(b)
+            Lambda(f, t) => CVal.Lambda(f, t)
+            Function(f) => CVal.Function(f)
+        }
+    }
+}
+
+impl Eq for CVal {
+    fn eq(self, other: CVal) -> bool {
+        cval_key(self) == cval_key(other)
+    }
+}
+
+fn cval_integer(bits: i128, ty: u32) -> CVal {
+    if ty == types.U128 && bits < 0 { CVal.UintHigh(bits as u128) }
+    else { CVal.Int(bits) }
+}
+
+pub fn cval_key(c: CVal) -> String {
+    var s = String.new()
+    match c {
+        World(w) => {
+            s.push('w')
+            w.show(&s)
+        }
+        Type(t) => {
+            s.push('t')
+            t.show(&s)
+        }
+        Int(i) => {
+            s.push('i')
+            i.show(&s)
+        }
+        UintHigh(i) => {
+            s.push('u')
+            i.show(&s)
+        }
+        Bool(b) => s.push_str(if b { "b1" } else { "b0" })
+        Lambda(f, t) => {
+            s.push('l')
+            f.show(&s)
+            s.push(',')
+            t.show(&s)
+        }
+        Function(f) => {
+            s.push('f')
+            f.show(&s)
+        }
+    }
+    s
+}
+
+// The key of a declaration and its compile-time arguments.
+fn inst_key(decl: u32, args: Vec(CVal)) -> String {
+    var s = String.new()
+    decl.show(&s)
+    for a in args {
+        s.push('|')
+        s.push_str(cval_key(a).as_str())
+    }
+    s
+}
+
+pub enum Sym {
+    Fn(u32)
+    Adt(u32)
+    Trait(u32)
+    Const(u32)
+    Module(u32)
+    Alias(u32)
+    Static(u32)
+    Family(u32)
+}
+
+impl Eq for Sym {
+    fn eq(self, other: Sym) -> bool {
+        let a = sym_parts(self)
+        let b = sym_parts(other)
+        a.0 == b.0 && a.1 == b.1
+    }
+}
+
+fn sym_parts(s: Sym) -> (i64, u32) {
+    match s {
+        Fn(i) => (0, i)
+        Adt(i) => (1, i)
+        Trait(i) => (2, i)
+        Const(i) => (3, i)
+        Module(i) => (4, i)
+        Alias(i) => (5, i)
+        Static(i) => (6, i)
+        Family(i) => (7, i)
+    }
+}
+
+pub struct SymEntry {
+    pub sym: Sym
+    pub public: bool
+    pub span: Span
+}
+
+pub struct ModScope {
+    pub names: Map(String, SymEntry)
+    // Modules whose public names this one sees too (the prelude's).
+    pub globs: Vec(u32)
+}
+
+pub enum AdtKind {
+    Struct(*ast.StructDecl)
+    Enum(*ast.EnumDecl)
+}
+
+pub struct AdtDecl {
+    pub module: u32
+    pub name: String
+    pub kind: AdtKind
+    pub span: Span
+    pub derives: Vec(String)
+    pub impls: Vec(u32)
+    // `#[view]`: holds borrows through raw pointers.
+    pub is_view: bool
+    // `#[interior]`.
+    pub is_interior: bool
+    pub is_linear: bool
+}
+
+impl AdtDecl {
+    // The compile-time parameters (a copy).
+    pub fn params(self) -> Vec(ast.Param) {
+        match self.kind {
+            Struct(s) => at(s).params.clone()
+            Enum(e) => at(e).params.clone()
+        }
+    }
+}
+
+pub enum Owner {
+    Free
+    Impl(u32)
+    Trait(u32)
+}
+
+pub struct FnDeclInfo {
+    pub module: u32
+    pub decl: *ast.FnDecl
+    pub span: Span
+    pub public: bool
+    pub owner: Owner
+    // `#[literal_check(param, check)]`: a literal argument for `param` is
+    // checked by calling `check` while compiling.
+    pub literal_check: Option((String, String))
+    // The other declaration and whether this declaration is generated.
+    pub reversible: Option((u32, bool))
+}
+
+pub struct ImplInfo {
+    pub module: u32
+    pub decl: *ast.ImplDecl
+    pub span: Span
+    pub fns: Map(String, u32)
+    pub assoc: Map(String, *ast.Ty)
+    pub trait_id: Option(u32)
+}
+
+pub struct TraitInfo {
+    pub module: u32
+    pub name: String
+    pub decl: *ast.TraitDecl
+    pub fns: Map(String, u32)
+    pub impls: Vec(u32)
+}
+
+// A literal argument for a `#[literal_check]` parameter: the called
+// function, its compile-time arguments, the checking function's name.
+pub struct PendingCheck {
+    pub fid: u32
+    pub cargs: Vec(CVal)
+    pub check: String
+    pub lit: String
+    pub span: Span
+}
+
+// What a compile-time evaluation runs: every function (only the reachable
+// ones with bodies, elaborated), the destructors by type, and what the
+// borrow kernel knows of the functions.
+pub struct ConstFns {
+    pub functions: Vec(mir.Function)
+    pub drops: Vec((u32, u32))
+    pub effects: Vec(check.Effect)
+}
+
+pub struct TypedConst {
+    pub c: Const
+    pub ty: u32
+}
+
+impl Clone for TypedConst {
+    fn clone(self) -> TypedConst {
+        TypedConst { c: self.c.clone(), ty: self.ty }
+    }
+}
+
+pub struct ConstInfo {
+    pub module: u32
+    pub decl: *ast.ConstDecl
+    pub span: Span
+    pub value: Option(TypedConst)
+    pub busy: bool
+}
+
+pub struct StaticInfo {
+    pub module: u32
+    pub decl: *ast.ConstDecl
+    pub span: Span
+    // Its type and first value, once needed.
+    pub done: Option(TypedConst)
+}
+
+pub struct AliasInfo {
+    pub module: u32
+    pub ty: *ast.Ty
+    pub resolving_at: Option(u32)
+    pub resolved: Option(u32)
+    pub resolved_here: Option((u32, u32))
+}
+
+pub struct EnvName {
+    pub name: String
+    pub val: CVal
+}
+
+impl Clone for EnvName {
+    fn clone(self) -> EnvName {
+        EnvName { name: self.name.clone(), val: self.val.clone() }
+    }
+}
+
+// The names a piece of code sees besides its module's: compile-time
+// parameters, `Self`.
+pub struct Env {
+    pub module: u32
+    pub names: Vec(EnvName)
+    pub self_ty: Option(u32)
+    pub world: Option((String, u32))
+}
+
+impl Clone for Env {
+    fn clone(self) -> Env {
+        Env {
+            module: self.module,
+            names: self.names.clone(),
+            self_ty: self.self_ty,
+            world: self.world.clone()
+        }
+    }
+}
+
+impl Env {
+    pub fn new(module: u32) -> Env {
+        Env { module: module, names: Vec(EnvName).new(), self_ty: None, world: None }
+    }
+
+    pub fn get(self, n: str) -> Option(CVal) {
+        var i = self.names.len()
+        while i > 0 {
+            i -= 1
+            if self.names[i].name == n {
+                return Some(self.names[i].val.clone())
+            }
+        }
+        None
+    }
+
+    pub fn push(inout self, n: str, v: CVal) {
+        match v {
+            World(w) => {
+                self.world = Some((n.to_string(), w))
+                return
+            }
+            _ => {}
+        }
+        self.names.push(EnvName { name: n.to_string(), val: v })
+    }
+}
+
+// A function instance whose body is still to be lowered.
+struct Pending {
+    id: u32
+    decl: u32
+    env: Env
+}
+
+// Where an instance came from, for error notes.
+pub struct InstInfo {
+    pub decl: u32
+    pub env: Env
+    // Where it was first asked for, and by which instance.
+    pub at: Span
+    pub from: Option(u32)
+}
+
+pub struct Lang {
+    pub drop: Option(u32)
+    pub clone: Option(u32)
+    pub plain: Option(u32)
+    pub option: Option(u32)
+    pub result: Option(u32)
+    pub string: Option(u32)
+    pub vec: Option(u32)
+    pub boxed: Option(u32)
+    pub iterator: Option(u32)
+    pub eq: Option(u32)
+    pub ord: Option(u32)
+    pub hash: Option(u32)
+    pub show: Option(u32)
+    // std.derive's `Derived`: the bodies of `#[derive(...)]`d methods.
+    pub derived: Option(u32)
+    // `std.mem.dyn_box` and `dyn_drop`, which `dyn` values use.
+    pub dyn_box: Option(u32)
+    pub dyn_drop: Option(u32)
+    // The prelude's `panic`, which calls the `#[panic_handler]` if there is one.
+    pub panic: Option(u32)
+}
+
+// A method that a `dyn Trait` value can call: the trait's declaration, its
+// place in the table (after the destructor), whether it takes
+// `inout self`, and its signature without `self` (as a closure's).
+pub struct DynMethod {
+    pub name: String
+    pub fid: u32
+    pub slot: i64
+    pub mutable: bool
+    pub sig: types.Sig
+}
+
+impl Clone for DynMethod {
+    fn clone(self) -> DynMethod {
+        DynMethod {
+            name: self.name.clone(),
+            fid: self.fid,
+            slot: self.slot,
+            mutable: self.mutable,
+            sig: self.sig.clone()
+        }
+    }
+}
+
+// An impl found for a type: the impl, and the arguments of its parameters.
+pub struct ImplHit {
+    pub imp: u32
+    pub args: Vec(CVal)
+}
+
+impl Clone for ImplHit {
+    fn clone(self) -> ImplHit {
+        ImplHit { imp: self.imp, args: self.args.clone() }
+    }
+}
+
+// A closure whose function is known while lowering. Its environment stays
+// in the ordinary MIR place and participates in borrow checking.
+pub struct ComptimeClosure {
+    pub id: u32
+    pub place: mir.Place
+    pub lambda: u32
+    pub specialized: bool
+}
+
+pub struct Sema {
+    pub workers: i64
+    pub ast: *load.Ast
+    pub types: Types
+    pub history: history.History
+    divisor_markers: Option(divisor.Markers)
+    pub mods: Vec(ModScope)
+    pub adts: Vec(AdtDecl)
+    pub fns: Vec(FnDeclInfo)
+    generated_decls: Vec(Box(ast.FnDecl))
+    pub erasure_annotations: Map(u32, erasure.Attribute)
+    pub erasure_companions: Map(u32, (u32, bool))
+    pub erasure_plans: Map(u32, Box(erasure.Plan))
+    pub erasure_stack: Vec(u32)
+    pub adjoint_annotations: Map(u32, adjoint.Attribute)
+    pub adjoint_order: Vec(u32)
+    pub adjoint_companions: Map(u32, u32)
+    pub adjoint_of: Map(u32, u32)
+    pub adjoint_sigs: Map(u32, adjoint.SigInfo)
+    pub adjoint_bodies: Map(u32, Box(adjoint.AdFn))
+    pub adjoint_outer_limits: Map(u32, Vec(i64))
+    pub adjoint_stack: Vec(u32)
+    pub reversible_bodies: Map(u32, Box(body.RevBlock))
+    pub reversible_stack: Vec(u32)
+    pub quantum_reversible: Set(u32)
+    pub impls: Vec(ImplInfo)
+    pub traits: Vec(TraitInfo)
+    pub consts: Vec(ConstInfo)
+    pub aliases: Vec(AliasInfo)
+    alias_scope: u32
+    pub families: Vec(type_family.Declaration)
+    pub family_stack: Vec((u32, u32))
+    pub family_floor: i64
+    pub family_steps: u32
+    pub statics: Vec(StaticInfo)
+    // Impls whose type is not a declared struct or enum (`impl str`).
+    pub other_impls: Vec(u32)
+    computed_impls: Vec(u32)
+    adt_insts: Map(String, u32)
+    pending_layouts: Vec((u32, Span))
+    linear_instances: Vec((u32, Span))
+    linear_forbidden_adts: Vec(u32)
+    fn_insts: Map(String, u32)
+    // The `export fn` defining each C symbol.
+    exports: Map(String, u32)
+    impl_cache: Map(String, Option(ImplHit))
+    pub out: Vec(mir.Function)
+    pub inst_info: Vec(Option(InstInfo))
+    queue: Vec(Pending)
+    queue_head: i64
+    pub eval_depth: u32
+    // What `#[literal_check]` functions said, by instance and literal.
+    pub literal_checks: Map(String, String)
+    // The checks to run once the program is lowered.
+    pub pending_checks: Vec(PendingCheck)
+    // By checking instance: the functions its evaluations run, prepared
+    // and checked once.
+    pub check_fns: Map(u32, ConstFns)
+    pub profile_comptime: bool
+    pub evaluations: Vec(interp.Report)
+    pub lang: Lang
+    // The functions marked `#[panic_handler]`, and the instance of the one
+    // a program may have.
+    handler_decls: Vec(u32)
+    // Declarations marked `#[no_alloc]` (0) or `#[no_panic]` (1).
+    effect_decls: Vec((u32, i64))
+    pub panic_handler: Option(u32)
+    pub profile: target.Profile
+    pub target: target.Target
+    pub checked: bool
+    pub world_trusted_calls: Map(u32, Span)
+    lambda_count: u32
+    // The lifted function of each `move fn` expression, by instance,
+    // position and compile-time names.
+    pub lambda_ids: Map(String, u32)
+    // Functions declared `-> impl ...` whose bodies are being lowered to
+    // find their result types.
+    inferring: Vec(u32)
+    // Instances being lowered, for "required by" notes.
+    stack: Vec(u32)
+    pub comptime_closures: Vec(ComptimeClosure)
+    // Errors of the functions lowered so far; each one's function is left
+    // without a body and the rest go on, so that one run reports several.
+    pub errors: Vec(Diag)
+    pub last_lambda: Option((u32, u32))
+    pub adt_args_of: Map(u32, Vec(CVal))
+    // The methods of each trait that `dyn` values call, by trait.
+    pub dyn_methods_of: Map(u32, Vec(DynMethod))
+    // The table of each type for each trait: "trait,type" -> functions.
+    pub vtables: Map(String, Vec(u32))
+    // For editors (`member_uses`): the member names of `x.name` and
+    // `x.name(...)` as lowered, each with the declaration it resolved to,
+    // and the use being lowered, until its member is found.
+    pub record_uses: bool
+    pub uses: Vec((Span, Span))
+    pub use_at: Option(Span)
+    // The completion field suffix and the types of its base in lowered instances.
+    pub editor_receiver: Option(Span)
+    pub editor_receiver_types: Vec(u32)
+}
+
+pub fn ty_err(span: Span, msg: str) -> Diag {
+    Diag.new(span, msg)
+}
+
+fn layout_error(ts: Types, e: types.LayoutError, span: Span) -> Diag {
+    match e {
+        Pending => ty_err(span, "cannot compute the layout of a type still being defined")
+        TooLarge => {
+            var msg = String.from("type exceeds the target's maximum object size of ")
+            ts.max_object_size().show(&msg)
+            msg.push_str(" bytes")
+            ty_err(span, msg.as_str())
+        }
+    }
+}
+
+// The interpreter and size queries need a concrete layout immediately.
+pub fn checked_layout(inout ts: Types, t: u32, span: Span) -> Result(types.Layout, Diag) {
+    match ts.try_layout(t) {
+        Ok(l) => Ok(l)
+        Err(e) => Err(layout_error(ts, e, span))
+    }
+}
+
+pub fn exact_int_float(magnitude: u128, negative: bool, ty: u32, span: Span) -> Result(f64, Diag) {
+    let wide = magnitude as f64
+    let f = if ty == types.F32 { wide as f32 as f64 } else { wide }
+    // Reject 2^128 before casting back, since the cast saturates to u128::MAX.
+    let two_128 = 18446744073709551616.0 * 18446744073709551616.0
+    if f >= two_128 || f as u128 != magnitude {
+        return Err(ty_err(span, "this integer is not exact as a float"))
+    }
+    Ok(if negative && magnitude != 0 { -f } else { f })
+}
+
+fn no_span() -> Span {
+    Span.new(0, 0, 0)
+}
+
+impl Sema {
+    pub fn new(a: load.Ast, tgt: target.Target, checked: bool, workers: i64) -> Sema {
+        Sema {
+            workers,
+            ast: &a
+            types: Types.with_ptr_size(if tgt.wasm() { 4 } else { 8 })
+            history: history.History.new()
+            divisor_markers: None
+            mods: Vec(ModScope).new()
+            adts: Vec(AdtDecl).new()
+            fns: Vec(FnDeclInfo).new()
+            generated_decls: Vec(Box(ast.FnDecl)).new()
+            erasure_annotations: Map(u32, erasure.Attribute).new()
+            erasure_companions: Map(u32, (u32, bool)).new()
+            erasure_plans: Map(u32, Box(erasure.Plan)).new()
+            erasure_stack: Vec(u32).new()
+            adjoint_annotations: Map(u32, adjoint.Attribute).new()
+            adjoint_order: Vec(u32).new()
+            adjoint_companions: Map(u32, u32).new()
+            adjoint_of: Map(u32, u32).new()
+            adjoint_sigs: Map(u32, adjoint.SigInfo).new()
+            adjoint_bodies: Map(u32, Box(adjoint.AdFn)).new()
+            adjoint_outer_limits: Map(u32, Vec(i64)).new()
+            adjoint_stack: Vec(u32).new()
+            reversible_bodies: Map(u32, Box(body.RevBlock)).new()
+            reversible_stack: Vec(u32).new()
+            quantum_reversible: Set(u32).new()
+            impls: Vec(ImplInfo).new()
+            traits: Vec(TraitInfo).new()
+            consts: Vec(ConstInfo).new()
+            aliases: Vec(AliasInfo).new()
+            alias_scope: 0
+            families: Vec(type_family.Declaration).new()
+            family_stack: Vec((u32, u32)).new()
+            family_floor: 0
+            family_steps: 0
+            statics: Vec(StaticInfo).new()
+            other_impls: Vec(u32).new()
+            computed_impls: Vec(u32).new()
+            adt_insts: Map(String, u32).new()
+            pending_layouts: Vec((u32, Span)).new()
+            linear_instances: Vec((u32, Span)).new()
+            linear_forbidden_adts: Vec(u32).new()
+            fn_insts: Map(String, u32).new()
+            exports: Map(String, u32).new()
+            impl_cache: Map(String, Option(ImplHit)).new()
+            out: Vec(mir.Function).new()
+            inst_info: Vec(Option(InstInfo)).new()
+            queue: Vec(Pending).new()
+            queue_head: 0
+            eval_depth: 0
+            literal_checks: Map(String, String).new()
+            pending_checks: Vec(PendingCheck).new()
+            check_fns: Map(u32, ConstFns).new()
+            profile_comptime: false
+            evaluations: Vec(interp.Report).new()
+            lang: Lang {
+                drop: None,
+                clone: None,
+                plain: None,
+                option: None,
+                result: None,
+                string: None,
+                vec: None,
+                boxed: None,
+                iterator: None,
+                eq: None,
+                ord: None,
+                hash: None,
+                show: None,
+                derived: None,
+                dyn_box: None,
+                dyn_drop: None,
+                panic: None
+            }
+            handler_decls: Vec(u32).new(),
+            effect_decls: Vec((u32, i64)).new()
+            panic_handler: None
+            profile: a.profile
+            target: tgt
+            checked: checked
+            world_trusted_calls: Map(u32, Span).new()
+            lambda_count: 0
+            lambda_ids: Map(String, u32).new()
+            inferring: Vec(u32).new()
+            stack: Vec(u32).new()
+            comptime_closures: Vec(ComptimeClosure).new()
+            errors: Vec(Diag).new()
+            last_lambda: None
+            adt_args_of: Map(u32, Vec(CVal)).new()
+            dyn_methods_of: Map(u32, Vec(DynMethod)).new()
+            vtables: Map(String, Vec(u32)).new()
+            record_uses: false
+            uses: Vec((Span, Span)).new()
+            use_at: None
+            editor_receiver: None
+            editor_receiver_types: Vec(u32).new()
+        }
+    }
+
+    // The member name `name` at the end of `whole` (`x.name`) is the next
+    // use whose declaration `found_use` records.
+    pub fn expect_use(inout self, whole: Span, name: str) {
+        if !self.record_uses { return }
+        self.use_at = Some(Span { file: whole.file, lo: whole.hi - name.len as u32, hi: whole.hi })
+    }
+
+    pub fn found_use(inout self, decl: Span) {
+        let Some(u) = self.use_at else { return }
+        self.uses.push((u, decl))
+        self.use_at = None
+    }
+
+    // ---- collecting declarations ----
+
+    pub fn collect(inout self) -> Result((), Diag) {
+        let a = at(self.ast)
+        for mi, m in a.modules {
+            let mi = mi as u32
+            var scope = ModScope { names: Map(String, SymEntry).new(), globs: Vec(u32).new() }
+            match a.prelude {
+                Some(p) => {
+                    if p != mi {
+                        scope.globs.push(p)
+                    }
+                }
+                None => {}
+            }
+            for im in m.imports {
+                if scope.names.contains(im.alias) {
+                    return Err(ty_err(im.span, ("`" + im.alias.as_str() +
+                        "` is defined twice").as_str()))
+                }
+                scope.names.insert(
+                    im.alias.clone(),
+                    SymEntry { sym: Sym.Module(im.module), public: false, span: im.span }
+                )
+            }
+            self.mods.push(scope)
+            for item in m.ast.items {
+                self.collect_item(mi, item)?
+            }
+        }
+        // All written names are reserved before any inverse is added, so a
+        // collision always points at the attribute argument.
+        for mi, m in a.modules {
+            for item in m.ast.items {
+                match reversible_attr(item, true)? {
+                    Some((name, span)) => self.reserve_inverse(
+                        mi as u32,
+                        item,
+                        name.as_str(),
+                        span
+                    )?
+                    None => {}
+                }
+                match erasure.attribute(item, true)? {
+                    Some(a) => self.reserve_erasure(mi as u32, item, a)?
+                    None => {}
+                }
+                match adjoint.attribute(item, true)? {
+                    Some(a) => self.reserve_adjoint(mi as u32, item, a)?
+                    None => {}
+                }
+            }
+        }
+        // The prelude's `pub import`s put those modules' names in every scope.
+        match a.prelude {
+            Some(p) => {
+                var globs = Vec(u32).new()
+                for im in a.modules[p as i64].imports {
+                    if im.public {
+                        globs.push(im.module)
+                    }
+                }
+                for mi in 0..self.mods.len() {
+                    for g in globs {
+                        if mi as u32 == p || g != mi as u32 {
+                            self.mods[mi].globs.push(g)
+                        }
+                    }
+                }
+            }
+            None => {}
+        }
+        self.find_history()
+        self.find_divisor()
+        // Impls: attach to their type and trait.
+        for i in 0..self.impls.len() {
+            let module = self.impls[i].module
+            let decl = at(self.impls[i].decl)
+            match decl.self_ty.kind {
+                Path(p, _) if p.len() == 1 && (p[0] == "WorldId" || p[0] == "WorldArena") =>
+                    return Err(ty_err(
+                    decl.self_ty.span,
+                    "world types are sealed against user impls"
+                ))
+                _ => {}
+            }
+            match decl.trait_ {
+                Some(tr) => {
+                    let t = self.resolve_trait(module, tr)?
+                    self.impls[i].trait_id = Some(t)
+                    self.traits[t as i64].impls.push(i as u32)
+                }
+                None => {}
+            }
+            if decl.trait_.is_none() {
+                let computed = match decl.self_ty.kind {
+                    Path(p, Some(_)) => self.computed_type_path(module, p)
+                    _ => false
+                }
+                match self.impl_head(module, decl.self_ty, decl.params) {
+                    Some(adt) => self.adts[adt as i64].impls.push(i as u32)
+                    None if computed => self.computed_impls.push(i as u32)
+                    None => self.other_impls.push(i as u32)
+                }
+            }
+        }
+        // Blanket impls (`impl(T: Int) Show for T`) are tried last.
+        for t in 0..self.traits.len() {
+            var first = Vec(u32).new()
+            var last = Vec(u32).new()
+            for i in self.traits[t].impls {
+                if is_blanket(at(self.impls[i as i64].decl)) {
+                    last.push(i)
+                } else {
+                    first.push(i)
+                }
+            }
+            first.extend(last)
+            self.traits[t].impls = first
+        }
+        self.find_lang()
+        for f in 0..self.fns.len() { self.world_declaration(f as u32)? }
+        if self.types.has_linear_decls {
+            for i, d in self.adts {
+                let name = d.name.as_str()
+                let denied = match self.module_name(d.module) {
+                    "std.map" => name == "Map" || name == "Set"
+                    "std.sync" => name == "Channel" || name == "Mutex" || name == "Once"
+                    "std.arena" => name == "Arena" || name == "Soa"
+                    _ => false
+                }
+                if denied { self.linear_forbidden_adts.push(i as u32) }
+            }
+        }
+        self.check_family_patterns()?
+        self.prepare_adjoints()?
+        Ok(())
+    }
+
+    fn find_lang(inout self) {
+        let Some(p) = at(self.ast).prelude else { return }
+        self.lang.drop = self.lang_trait(p, "Drop")
+        self.lang.clone = self.lang_trait(p, "Clone")
+        self.lang.plain = self.lang_trait(p, "Plain")
+        self.lang.iterator = self.lang_trait(p, "Iterator")
+        self.lang.eq = self.lang_trait(p, "Eq")
+        self.lang.ord = self.lang_trait(p, "Ord")
+        self.lang.hash = self.lang_trait(p, "Hash")
+        self.lang.show = self.lang_trait(p, "Show")
+        self.lang.option = self.lang_adt(p, "Option")
+        self.lang.result = self.lang_adt(p, "Result")
+        self.lang.string = self.lang_adt(p, "String")
+        self.lang.vec = self.lang_adt(p, "Vec")
+        self.lang.boxed = self.lang_adt(p, "Box")
+        self.lang.dyn_box = self.lang_fn(p, "dyn_box")
+        self.lang.dyn_drop = self.lang_fn(p, "dyn_drop")
+        match self.lookup(p, "panic") {
+            Some(Fn(f)) => self.lang.panic = Some(f)
+            _ => {}
+        }
+        match at(self.ast).derive {
+            Some(d) => self.lang.derived = self.lang_trait(d, "Derived")
+            None => {}
+        }
+    }
+
+    // With `-mgeneral-regs-only` there are no registers for floats: a
+    // function that holds one in a local, or whose C signature passes one,
+    // is an error, one per function.
+    fn reject_floats(inout self) {
+        var errors = Vec(Diag).new()
+        for f in self.out {
+            var at_span: Option(Span) = None
+            match f.body {
+                Some(b) => {
+                    for l in b.locals {
+                        if self.types.has_float(l.ty) {
+                            at_span = Some(if l.span.hi > l.span.lo { l.span } else { f.span })
+                            break
+                        }
+                    }
+                }
+                None => {
+                    var holds = self.types.has_float(f.sig.ret)
+                    for p in f.sig.params {
+                        if self.types.has_float(p) { holds = true }
+                    }
+                    if holds { at_span = Some(f.span) }
+                }
+            }
+            match at_span {
+                Some(span) => errors.push(ty_err(
+                    span,
+                    (
+                        "`" + f.name.as_str() +
+                            "` uses a floating-point value, which -mgeneral-regs-only leaves no registers for"
+                    ).as_str()
+                ))
+                None => {}
+            }
+        }
+        for e in errors.into_iter() { self.errors.push(e) }
+    }
+
+    // The instance of the program's `#[panic_handler]`, which must take a
+    // `str` and return `never`.
+    fn find_panic_handler(inout self) -> Result(Option(u32), Diag) {
+        if self.handler_decls.len() == 0 {
+            return Ok(None)
+        }
+        let f = self.handler_decls[0]
+        let d = at(self.fns[f as i64].decl)
+        if self.handler_decls.len() > 1 {
+            let other = at(self.fns[self.handler_decls[1] as i64].decl)
+            return Err(ty_err(other.name_span, "a program has one `#[panic_handler]`"))
+        }
+        let id = self.instance(f, Vec(CVal).new(), no_span())?
+        let sig = self.out[id as i64].sig.clone()
+        if sig.params[0] != types.STR || sig.ret != types.NEVER {
+            return Err(ty_err(
+                d.name_span,
+                "a `#[panic_handler]` function is `fn(msg: str) -> never`"
+            ))
+        }
+        Ok(Some(id))
+    }
+
+    fn lang_trait(self, p: u32, n: str) -> Option(u32) {
+        match self.lookup(p, n) {
+            Some(Trait(t)) => Some(t)
+            _ => None
+        }
+    }
+
+    // A function of `std.mem`, which the prelude imports.
+    fn lang_fn(self, p: u32, n: str) -> Option(u32) {
+        var path = Vec(String).new()
+        path.push(String.from("mem"))
+        path.push(String.from(n))
+        match self.lookup_path(p, path) {
+            Some((Fn(f), _)) => Some(f)
+            _ => None
+        }
+    }
+
+    fn lang_adt(self, p: u32, n: str) -> Option(u32) {
+        match self.lookup(p, n) {
+            Some(Adt(t)) => Some(t)
+            _ => None
+        }
+    }
+
+    fn find_history(inout self) {
+        let Some(m) = at(self.ast).history else { return }
+        let Some(put) = self.lang_adt(m, "Put") else { return }
+        let Some(read) = self.lang_adt(m, "Read") else { return }
+        let Some(take) = self.lang_adt(m, "Take") else { return }
+        let Some(observe) = self.lang_adt(m, "Observe") else { return }
+        let Some(observed) = self.lang_adt(m, "Observed") else { return }
+        let Some(separation) = self.lang_adt(m, "Separation") else { return }
+        let Some(apart) = self.lang_adt(m, "Apart") else { return }
+        let Some(indistinguishable) = self.lang_adt(m, "Indistinguishable") else { return }
+        self.history.markers = Some(history.Markers {
+            put, read, take, observe, observed, separation, apart, indistinguishable
+        })
+    }
+
+    fn find_divisor(inout self) {
+        let Some(m) = at(self.ast).divisor else { return }
+        let Some(graph) = self.lang_adt(m, "Graph") else { return }
+        let Some(edge) = self.lang_adt(m, "Edge") else { return }
+        let Some(at) = self.lang_adt(m, "At") else { return }
+        let Some(class) = self.lang_adt(m, "Class") else { return }
+        let Some(order) = self.lang_adt(m, "Order") else { return }
+        let Some(period) = self.lang_adt(m, "Period") else { return }
+        let Some(unbalanced) = self.lang_adt(m, "Unbalanced") else { return }
+        let Some(index) = self.lang_adt(m, "DivisorClass") else { return }
+        self.divisor_markers = Some(divisor.Markers {
+            graph, edge, at, class, order, period, unbalanced, index
+        })
+    }
+
+    fn is_computed_adt(self, decl: u32) -> bool {
+        if self.history.is_computed(decl) { return true }
+        match self.divisor_markers {
+            Some(markers) => markers.is_computed(decl)
+            None => false
+        }
+    }
+
+    fn is_encoding_adt(self, decl: u32) -> bool {
+        self.history.is_encoding(decl) || self.is_divisor_graph(decl)
+    }
+
+    fn is_divisor_graph(self, decl: u32) -> bool {
+        match self.divisor_markers {
+            Some(markers) => decl == markers.graph
+            None => false
+        }
+    }
+
+    // The struct or enum an impl is for, when its type names one.
+    fn impl_head(self, module: u32, t: ast.Ty, params: Vec(ast.Param)) -> Option(u32) {
+        match t.kind {
+            Path(p, _) => {
+                if p.len() == 1 && names_param(params, p[0].as_str()) {
+                    return None
+                }
+                match self.lookup_path(module, p) {
+                    Some((Adt(a), _)) if !self.is_computed_adt(a) => return Some(a)
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        None
+    }
+
+    pub fn computed_type_path(self, module: u32, p: Vec(String)) -> bool {
+        match self.lookup_path(module, p) {
+            Some((Family(_), _)) => true
+            Some((Adt(a), _)) => self.is_computed_adt(a)
+            _ => false
+        }
+    }
+
+    fn define(
+        inout self,
+        module: u32,
+        name: str,
+        sym: Sym,
+        public: bool,
+        span: Span
+    ) -> Result((), Diag) {
+        if self.mods[module as i64].names.contains(name) {
+            return Err(ty_err(span, ("`" + name + "` is defined twice").as_str()))
+        }
+        self.mods[module as i64].names.insert(
+            name.to_string(),
+            SymEntry { sym: sym, public: public, span: span }
+        )
+        Ok(())
+    }
+
+    fn reserve_inverse(
+        inout self,
+        module: u32,
+        item: ast.Item,
+        name: str,
+        span: Span
+    ) -> Result((), Diag) {
+        match self.mods[module as i64].names.get(name.to_string()) {
+            Some(e) => return Err(
+                ty_err(span, ("inverse name `" + name + "` is already defined").as_str())
+                    .note(Some(e.span), "conflicting declaration is here")
+            )
+            None => {}
+        }
+        let ast.ItemKind.Fn(f) = item.kind else { panic("expected a reversible function") }
+        let Sym.Fn(forward) = self.lookup(module, f.name.as_str()).unwrap() else {
+            panic("expected a reversible function")
+        }
+        var d = f.clone()
+        d.name = name.to_string()
+        d.name_span = span
+        let inverse = self.fns.len() as u32
+        let boxed = Box.new(d)
+        let ptr = &boxed.deref()
+        self.generated_decls.push(boxed)
+        self.fns.push(FnDeclInfo {
+            module: module,
+            decl: ptr,
+            span: span,
+            public: item.public,
+            owner: Owner.Free,
+            literal_check: None,
+            reversible: Some((forward, true))
+        })
+        self.fns[forward as i64].reversible = Some((inverse, false))
+        self.define(module, name, Sym.Fn(inverse), item.public, span)
+    }
+
+    fn reserve_erasure(
+        inout self,
+        module: u32,
+        item: ast.Item,
+        a: erasure.Attribute
+    ) -> Result((), Diag) {
+        let tree = at(self.ast)
+        var imported = false
+        for im in tree.modules[module as i64].imports {
+            if Some(im.module) == tree.erasure { imported = true }
+        }
+        if !imported { return Err(ty_err(a.span, "`#[erasure]` requires `import std.erasure`")) }
+        let ast.ItemKind.Fn(f) = item.kind else { panic("expected an erasure function") }
+        let Sym.Fn(forward) = self.lookup(module, f.name.as_str()).unwrap() else {
+            panic("expected an erasure function")
+        }
+        if self.fns[forward as i64].reversible.is_some() {
+            return Err(ty_err(a.span, "`#[erasure]` cannot be combined with `#[reversible]`"))
+        }
+        for undo in [false, true] {
+            let d = erasure.companion(f, a, undo)
+            let name = d.name.clone()
+            let span = d.name_span
+            match self.mods[module as i64].names.get(name) {
+                Some(e) => return Err(ty_err(span,
+                    ("erasure companion name `" + name.as_str() + "` is already defined").as_str()
+                ).note(Some(e.span), "conflicting declaration is here"))
+                None => {}
+            }
+            let id = self.fns.len() as u32
+            let boxed = Box.new(d)
+            let ptr = &boxed.deref()
+            self.generated_decls.push(boxed)
+            self.fns.push(FnDeclInfo {
+                module, decl: ptr, span, public: item.public, owner: Owner.Free,
+                literal_check: None, reversible: None
+            })
+            self.erasure_companions.insert(id, (forward, undo))
+            self.define(module, name.as_str(), Sym.Fn(id), item.public, span)?
+        }
+        self.erasure_annotations.insert(forward, a.clone())
+        Ok(())
+    }
+
+    fn reserve_adjoint(
+        inout self,
+        module: u32,
+        item: ast.Item,
+        a: adjoint.Attribute
+    ) -> Result((), Diag) {
+        let ast.ItemKind.Fn(f) = item.kind else { panic("expected an adjoint function") }
+        let Sym.Fn(forward) = self.lookup(module, f.name.as_str()).unwrap() else {
+            panic("expected an adjoint function")
+        }
+        if self.fns[forward as i64].reversible.is_some() {
+            return Err(ty_err(a.span, "`#[adjoint]` cannot be combined with `#[reversible]`"))
+        }
+        if self.erasure_annotations.contains(forward) {
+            return Err(ty_err(a.span, "`#[adjoint]` cannot be combined with `#[erasure]`"))
+        }
+        let d = adjoint.placeholder_companion(f, a)
+        let name = d.name.clone()
+        let span = d.name_span
+        match self.mods[module as i64].names.get(name) {
+            Some(e) => return Err(ty_err(span,
+                ("adjoint companion name `" + name.as_str() + "` is already defined").as_str()
+            ).note(Some(e.span), "conflicting declaration is here"))
+            None => {}
+        }
+        let id = self.fns.len() as u32
+        let boxed = Box.new(d)
+        let ptr = &boxed.deref()
+        self.generated_decls.push(boxed)
+        self.fns.push(FnDeclInfo {
+            module, decl: ptr, span, public: item.public, owner: Owner.Free,
+            literal_check: None, reversible: None
+        })
+        self.effect_decls.push((id, 0))
+        self.adjoint_companions.insert(id, forward)
+        self.adjoint_of.insert(forward, id)
+        self.adjoint_annotations.insert(forward, a.clone())
+        self.adjoint_order.push(forward)
+        self.define(module, name.as_str(), Sym.Fn(id), item.public, span)
+    }
+
+    fn adjoint_budget(inout self, f: u32, a: adjoint.Attribute) -> Result(Option(i64), Diag) {
+        if !a.has_budget { return Ok(None) }
+        let invalid = "adjoint checkpoint budget must be an integer from 1 to 64"
+        match a.literal {
+            Some(n) => {
+                if n < 1 || n > adjoint.MAX_CHECKPOINTS as u128 {
+                    return Err(ty_err(a.budget_span, invalid))
+                }
+                Ok(Some(n as i64))
+            }
+            None => {
+                let module = self.fns[f as i64].module
+                let Some(Sym.Const(id)) = self.lookup(module, a.budget.as_str()) else {
+                    return Err(ty_err(
+                        a.budget_span,
+                        "adjoint checkpoint budget must be an integer literal or integer const"
+                    ))
+                }
+                let val = self.const_value(id)?
+                match val.c {
+                    Int(n, _) if n >= 1 && n <= adjoint.MAX_CHECKPOINTS as i128 => Ok(Some(
+                        n as i64
+                    ))
+                    _ => Err(ty_err(a.budget_span, invalid))
+                }
+            }
+        }
+    }
+
+    fn prepare_adjoints(inout self) -> Result((), Diag) {
+        let forwards = self.adjoint_order.clone()
+        for fwd in forwards {
+            let a = self.adjoint_annotations.get(fwd).unwrap().clone()
+            let comp: u32 = match self.adjoint_of.get(fwd) {
+                Some(x) => x
+                None => panic("missing adjoint companion")
+            }
+            let module = self.fns[fwd as i64].module
+            let f = at(self.fns[fwd as i64].decl)
+            let env = Env.new(module)
+            let budget = self.adjoint_budget(fwd, a)?
+            var param_tys = Vec(u32).new()
+            var param_inout = Vec(bool).new()
+            var param_float = Vec(bool).new()
+            var float_count = 0
+            for p in f.params {
+                let Some(pt) = p.ty else {
+                    return Err(ty_err(p.span, "`#[adjoint]` parameters need explicit types"))
+                }
+                let ty = self.resolve_ty(pt, env)?
+                let is_inout = p.mode == ast.Mode.Inout
+                let is_f = adjoint.is_float_ty(ty)
+                if is_f {
+                    float_count += 1
+                } else if is_inout || !adjoint.is_readonly_scalar_ty(self.types, ty) {
+                    return Err(ty_err(
+                        p.span,
+                        "`#[adjoint]` parameters must be `f32`/`f64` (by value or `inout`) or read-only integers/bools"
+                    ))
+                }
+                param_tys.push(ty)
+                param_inout.push(is_inout)
+                param_float.push(is_f)
+            }
+            if float_count == 0 {
+                return Err(ty_err(
+                    a.span,
+                    "`#[adjoint]` requires at least one `f32` or `f64` parameter"
+                ))
+            }
+            let ret_ty = match f.ret {
+                Some(rt) => self.resolve_ty(rt, env)?
+                None => types.UNIT
+            }
+            let has_float_ret = adjoint.is_float_ty(ret_ty)
+            if ret_ty != types.UNIT && !has_float_ret {
+                return Err(ty_err(
+                    a.span,
+                    "`#[adjoint]` result type must be `()`, `f32` or `f64`"
+                ))
+            }
+            let sig = adjoint.SigInfo {
+                param_tys, param_inout, param_float, ret_ty, has_float_ret, budget
+            }
+            let decl = adjoint.companion(f, a, sig.clone(), self.types)
+            let boxed = Box.new(decl)
+            let ptr = &boxed.deref()
+            self.generated_decls.push(boxed)
+            self.fns[comp as i64].decl = ptr
+            self.adjoint_sigs.insert(fwd, sig)
+        }
+        Ok(())
+    }
+
+    pub fn pebble_stream_hooks(
+        inout self,
+        module: u32,
+        span: Span
+    ) -> Result(adjoint.StreamHooks, Diag) {
+        let tree = at(self.ast)
+        var imported = Some(module) == tree.pebble
+        for im in tree.modules[module as i64].imports {
+            if Some(im.module) == tree.pebble { imported = true }
+        }
+        if !imported {
+            return Err(ty_err(
+                span,
+                "`#[adjoint]` checkpointed loops require `import std.pebble`"
+            ))
+        }
+        let peb = tree.pebble.unwrap()
+        let Some(adt_decl) = self.lang_adt(peb, "RevolveStream") else {
+            return Err(ty_err(span, "std.pebble must define RevolveStream"))
+        }
+        let stream_ty = self.adt_instance(adt_decl, Vec(CVal).new(), span)?
+        let Some(h_new) = self.find_method(stream_ty, "new")? else {
+            return Err(ty_err(span, "std.pebble.RevolveStream must define `new`"))
+        }
+        let Some(h_next) = self.find_method(stream_ty, "next_tag")? else {
+            return Err(ty_err(span, "std.pebble.RevolveStream must define `next_tag`"))
+        }
+        let Some(h_arg) = self.find_method(stream_ty, "arg")? else {
+            return Err(ty_err(span, "std.pebble.RevolveStream must define `arg`"))
+        }
+        let Some(h_pos) = self.find_method(stream_ty, "pos")? else {
+            return Err(ty_err(span, "std.pebble.RevolveStream must define `pos`"))
+        }
+        let new_fn = self.instance(h_new.imp, h_new.args, span)?
+        let next_tag_fn = self.instance(h_next.imp, h_next.args, span)?
+        let arg_fn = self.instance(h_arg.imp, h_arg.args, span)?
+        let pos_fn = self.instance(h_pos.imp, h_pos.args, span)?
+        Ok(adjoint.StreamHooks { stream_ty, new_fn, next_tag_fn, arg_fn, pos_fn })
+    }
+
+    fn erasure_signature(
+        inout self,
+        forward: u32,
+        undo: bool,
+        inout env: Env,
+        span: Span
+    ) -> Result((), Diag) {
+        let module = at(self.ast).erasure.unwrap()
+        let Some(decl) = self.lang_adt(module, "Tape") else {
+            return Err(ty_err(span, "std.erasure must define Tape"))
+        }
+        let tape = self.adt_instance(decl, Vec(CVal).new(), span)?
+        env.push(erasure.TAPE_TYPE, CVal.Type(tape))
+        if undo {
+            let Some(error) = self.lang_adt(module, "UndoError") else {
+                return Err(ty_err(span, "std.erasure must define UndoError"))
+            }
+            let error = self.adt_instance(error, Vec(CVal).new(), span)?
+            let f = at(self.fns[forward as i64].decl)
+            let input = self.resolve_ty(f.params[0].ty.clone().unwrap(), env)?
+            let Some(result) = self.lang.result else {
+                return Err(ty_err(span, "erasure requires Result"))
+            }
+            var args = Vec(CVal).new()
+            args.push(CVal.Type(input))
+            args.push(CVal.Type(error))
+            let result = self.adt_instance(result, args, span)?
+            env.push(erasure.RESULT_TYPE, CVal.Type(result))
+        }
+        Ok(())
+    }
+
+    pub fn erasure_helper(inout self, name: str, t: u32, span: Span) -> Result(u32, Diag) {
+        let module = at(self.ast).erasure.unwrap()
+        let Some(Sym.Fn(f)) = self.lookup(module, name) else {
+            return Err(ty_err(span, ("std.erasure must define " + name).as_str()))
+        }
+        var args = Vec(CVal).new()
+        args.push(CVal.Type(t))
+        self.instance(f, args, span)
+    }
+
+    pub fn erasure_budget(inout self, f: u32, a: erasure.Attribute) -> Result(i64, Diag) {
+        let invalid = "erasure budget must be an integer from 0 to 16"
+        match a.literal {
+            Some(n) => {
+                if n > 16 { return Err(ty_err(a.budget_span, invalid)) }
+                Ok(n as i64)
+            }
+            None => {
+                let module = self.fns[f as i64].module
+                let Some(Sym.Const(id)) = self.lookup(module, a.budget.as_str()) else {
+                    return Err(ty_err(a.budget_span, "erasure budget must name an integer const"))
+                }
+                let val = self.const_value(id)?
+                match val.c {
+                    Int(n, _) if n >= 0 && n <= 16 => Ok(n as i64)
+                    _ => Err(ty_err(a.budget_span, invalid))
+                }
+            }
+        }
+    }
+
+    fn collect_item(inout self, module: u32, item: ref ast.Item) -> Result((), Diag) {
+        test_attr(item, true)?
+        let handler = panic_handler_attr(item, true)?
+        let linear = linear_attr(item)?
+        if linear {
+            self.types.has_linear_decls = true
+            for name in derives(item) {
+                if name == "Clone" || name == "Plain" || name == "Drop" {
+                    return Err(ty_err(item.span,
+                        ("cannot derive `" + name.as_str() + "` for a linear type").as_str()))
+                }
+            }
+        }
+        match item.kind {
+            Import(_) => {}
+            Fn(f) => {
+                let id = self.fns.len() as u32
+                if handler {
+                    self.handler_decls.push(id)
+                }
+                for k in effect_attrs(item) { self.effect_decls.push((id, k)) }
+                self.fns.push(FnDeclInfo {
+                    module: module,
+                    decl: &f,
+                    span: item.span,
+                    public: item.public,
+                    owner: Owner.Free,
+                    literal_check: literal_check_attr(item)?,
+                    reversible: None
+                })
+                self.define(module, f.name.as_str(), Sym.Fn(id), item.public, f.name_span)?
+            }
+            Struct(s) => {
+                let id = self.adts.len() as u32
+                self.adts.push(AdtDecl {
+                    module: module
+                    name: s.name.clone()
+                    kind: AdtKind.Struct(&s)
+                    span: item.span
+                    derives: derives(item)
+                    impls: Vec(u32).new()
+                    is_view: has_attr(item, "view")
+                    is_interior: has_attr(item, "interior")
+                    is_linear: linear
+                })
+                self.define(module, s.name.as_str(), Sym.Adt(id), item.public, item.span)?
+            }
+            Enum(e) => {
+                let id = self.adts.len() as u32
+                self.adts.push(AdtDecl {
+                    module: module
+                    name: e.name.clone()
+                    kind: AdtKind.Enum(&e)
+                    span: item.span
+                    derives: derives(item)
+                    impls: Vec(u32).new()
+                    is_view: has_attr(item, "view")
+                    is_interior: has_attr(item, "interior")
+                    is_linear: linear
+                })
+                self.define(module, e.name.as_str(), Sym.Adt(id), item.public, item.span)?
+            }
+            Const(c) => {
+                let id = self.consts.len() as u32
+                self.consts.push(ConstInfo {
+                    module: module,
+                    decl: &c,
+                    span: item.span,
+                    value: None,
+                    busy: false
+                })
+                self.define(module, c.name.as_str(), Sym.Const(id), item.public, item.span)?
+            }
+            Static(c) => {
+                let id = self.statics.len() as u32
+                self.statics.push(StaticInfo {
+                    module: module,
+                    decl: &c,
+                    span: item.span,
+                    done: None
+                })
+                self.define(module, c.name.as_str(), Sym.Static(id), item.public, item.span)?
+            }
+            TypeAlias(name, t) => {
+                match t {
+                    Some(t) => {
+                        let id = self.aliases.len() as u32
+                        self.aliases.push(AliasInfo {
+                            module, ty: &t, resolving_at: None, resolved: None, resolved_here: None
+                        })
+                        self.define(module, name.as_str(), Sym.Alias(id), item.public, item.span)?
+                    }
+                    None => return Err(ty_err(item.span, "a type alias needs `= type`"))
+                }
+            }
+            TypeFamily(f) => {
+                let id = self.families.len() as u32
+                self.families.push(type_family.Declaration { module, decl: &f })
+                self.define(module, f.name.as_str(), Sym.Family(id), item.public, item.span)?
+            }
+            Trait(t) => {
+                let id = self.traits.len() as u32
+                var fns = Map(String, u32).new()
+                for sub in t.items {
+                    reversible_attr(sub, false)?
+                    erasure.attribute(sub, false)?
+                    adjoint.attribute(sub, false)?
+                    linear_attr(sub)?
+                    match sub.kind {
+                        Fn(f) => {
+                            let fid = self.fns.len() as u32
+                            self.fns.push(FnDeclInfo {
+                                module: module,
+                                decl: &f,
+                                span: sub.span,
+                                public: true,
+                                owner: Owner.Trait(id),
+                                literal_check: literal_check_attr(sub)?,
+                                reversible: None
+                            })
+                            test_attr(sub, false)?
+                            panic_handler_attr(sub, false)?
+                            for k in effect_attrs(sub) { self.effect_decls.push((fid, k)) }
+                            fns.insert(f.name.clone(), fid);
+                        }
+                        TypeAlias(_, _) => {}
+                        _ => return Err(ty_err(
+                            sub.span,
+                            "a trait holds functions and associated types"
+                        ))
+                    }
+                }
+                self.traits.push(TraitInfo {
+                    module: module,
+                    name: t.name.clone(),
+                    decl: &t,
+                    fns: fns,
+                    impls: Vec(u32).new()
+                })
+                self.define(module, t.name.as_str(), Sym.Trait(id), item.public, item.span)?
+            }
+            Impl(im) => {
+                let id = self.impls.len() as u32
+                var fns = Map(String, u32).new()
+                var assoc = Map(String, *ast.Ty).new()
+                for sub in im.items {
+                    reversible_attr(sub, false)?
+                    erasure.attribute(sub, false)?
+                    adjoint.attribute(sub, false)?
+                    linear_attr(sub)?
+                    match sub.kind {
+                        Fn(f) => {
+                            let fid = self.fns.len() as u32
+                            self.fns.push(FnDeclInfo {
+                                module: module,
+                                decl: &f,
+                                span: sub.span,
+                                public: sub.public || im.trait_.is_some(),
+                                owner: Owner.Impl(id),
+                                literal_check: literal_check_attr(sub)?,
+                                reversible: None
+                            })
+                            test_attr(sub, false)?
+                            panic_handler_attr(sub, false)?
+                            for k in effect_attrs(sub) { self.effect_decls.push((fid, k)) }
+                            if fns.contains(f.name) {
+                                return Err(ty_err(f.name_span, ("`" + f.name.as_str() +
+                                    "` is defined twice in this impl").as_str()))
+                            }
+                            fns.insert(f.name.clone(), fid);
+                        }
+                        TypeAlias(n, t) => {
+                            match t {
+                                Some(t) => {
+                                    assoc.insert(n.clone(), &t);
+                                }
+                                None => return Err(ty_err(
+                                    sub.span,
+                                    "an impl holds functions and associated types"
+                                ))
+                            }
+                        }
+                        _ => return Err(ty_err(
+                            sub.span,
+                            "an impl holds functions and associated types"
+                        ))
+                    }
+                }
+                self.impls.push(ImplInfo {
+                    module: module,
+                    decl: &im,
+                    span: item.span,
+                    fns: fns,
+                    assoc: assoc,
+                    trait_id: None
+                })
+            }
+        }
+        Ok(())
+    }
+
+    // ---- names ----
+
+    pub fn lookup_in_module(self, module: u32, name: str, from_outside: bool) -> Option(SymEntry) {
+        match self.mods[module as i64].names.get(name) {
+            Some(e) => {
+                if !from_outside || e.public {
+                    match e.sym {
+                        Module(_) => {
+                            if from_outside {
+                                return None
+                            }
+                        }
+                        _ => {}
+                    }
+                    return Some(SymEntry { sym: e.sym, public: e.public, span: e.span })
+                }
+            }
+            None => {}
+        }
+        None
+    }
+
+    // A name as seen from inside a module: its own items, then the globs.
+    pub fn lookup(self, module: u32, name: str) -> Option(Sym) {
+        match self.mods[module as i64].names.get(name) {
+            Some(e) => return Some(e.sym)
+            None => {}
+        }
+        for g in self.mods[module as i64].globs {
+            match self.lookup_in_module(g, name, true) {
+                Some(e) => return Some(e.sym)
+                None => {}
+            }
+        }
+        None
+    }
+
+    // The types a module sees by name: its own, its imports' and the
+    // prelude's.
+    pub fn type_names(self, module: u32) -> Vec(String) {
+        var out = Vec(String).new()
+        var mods = Vec(u32).new()
+        mods.push(module)
+        for g in self.mods[module as i64].globs { mods.push(g) }
+        for m in mods {
+            for k in self.mods[m as i64].names.keys() {
+                let Some(e) = self.lookup_in_module(m, k.as_str(), m != module) else { continue }
+                match e.sym {
+                    Adt(_) | Alias(_) | Family(_) | Trait(_) => out.push(k.clone())
+                    _ => {}
+                }
+            }
+        }
+        out
+    }
+
+    pub fn lookup_path(self, module: u32, path: Vec(String)) -> Option((Sym, u32)) {
+        var s = match self.lookup(module, path[0].as_str()) {
+            Some(s) => s
+            None => return None
+        }
+        var m = module
+        for i in 1..path.len() {
+            let mm = match s {
+                Module(mm) => mm
+                _ => return None
+            }
+            m = mm
+            s = match self.lookup_in_module(mm, path[i].as_str(), true) {
+                Some(e) => e.sym
+                None => return None
+            }
+        }
+        Some((s, m))
+    }
+
+    pub fn resolve_trait(inout self, module: u32, t: ast.Ty) -> Result(u32, Diag) {
+        match t.kind {
+            Path(p, _) => match self.lookup_path(module, p) {
+                Some((Trait(id), _)) => return Ok(id)
+                _ => {}
+            }
+            _ => {}
+        }
+        Err(ty_err(t.span, "expected a trait"))
+    }
+
+    // Private items are seen by their own module, and the standard
+    // library's modules see each other's.
+    pub fn same_package(self, a: u32, b: u32) -> bool {
+        a == b || (self.module_name(a).starts_with("std.") &&
+            self.module_name(b).starts_with("std."))
+    }
+
+    // A static's type and first value (a constant, or zeroed).
+    pub fn static_info(inout self, id: u32) -> Result(TypedConst, Diag) {
+        match self.statics[id as i64].done {
+            Some(d) => return Ok(d.clone())
+            None => {}
+        }
+        let decl = at(self.statics[id as i64].decl)
+        let env = Env.new(self.statics[id as i64].module)
+        if decl.ty.is_none() {
+            return Err(ty_err(self.statics[id as i64].span, "a static needs its type written"))
+        }
+        let t = match decl.ty {
+            Some(tyx) => self.resolve_ty(tyx, env)?
+            None => types.UNIT
+        }
+        if self.types.is_linear(t) {
+            return Err(ty_err(decl.value.span, "a static cannot have a linear type"))
+        }
+        var c = Const.Zeroed(t)
+        if !is_zeroed_call(decl.value) {
+            let r = self.const_expr(decl.value, env, Some(t))?
+            if r.ty != t {
+                return Err(ty_err(decl.value.span, self.expected_found(t, r.ty).as_str()))
+            }
+            c = r.c.clone()
+        }
+        let done = TypedConst { c: c, ty: t }
+        self.statics[id as i64].done = Some(done.clone())
+        Ok(done)
+    }
+
+    pub fn module_name(self, m: u32) -> str {
+        at(self.ast).modules[m as i64].name.as_str()
+    }
+
+    // "expected `T`, found `U`"
+    pub fn expected_found(self, t: u32, u: u32) -> String {
+        let (a, b) = (self.types.show(t), self.types.show(u))
+        var m = "expected `" + a.as_str() + "`, found `" + b.as_str() + "`"
+        if a == b && a.as_str().contains("move fn") {
+            m.push_str(" (each `move fn` has a type of its own, even with the same signature)")
+        }
+        m
+    }
+
+    // ---- types ----
+
+    pub fn builtin_ty(name: str) -> Option(u32) {
+        if name == "bool" { return Some(types.BOOL) }
+        if name == "i8" { return Some(types.I8) }
+        if name == "i16" { return Some(types.I16) }
+        if name == "i32" { return Some(types.I32) }
+        if name == "i64" || name == "int" { return Some(types.I64) }
+        if name == "u8" { return Some(types.U8) }
+        if name == "u16" { return Some(types.U16) }
+        if name == "u32" { return Some(types.U32) }
+        if name == "u64" { return Some(types.U64) }
+        if name == "i128" { return Some(types.I128) }
+        if name == "u128" { return Some(types.U128) }
+        if name == "f32" { return Some(types.F32) }
+        if name == "f64" { return Some(types.F64) }
+        if name == "str" { return Some(types.STR) }
+        if name == "type" { return Some(types.TYPE) }
+        if name == "never" { return Some(types.NEVER) }
+        None
+    }
+
+    pub fn resolve_ty(inout self, t: ast.Ty, env: Env) -> Result(u32, Diag) {
+        match t.kind {
+            Path(p, args) => self.resolve_path_ty(p, args, env, t.span)
+            Ptr(inner) => {
+                if env.world.is_some() {
+                    return Err(ty_err(t.span, "raw pointers are not admitted in a world"))
+                }
+                let i = self.resolve_ty(inner.deref(), env)?
+                Ok(self.types.ptr(i))
+            }
+            Ref(inner, m) => {
+                let i = self.resolve_ty(inner.deref(), env)?
+                Ok(if m { self.types.refmut(i) } else { self.types.refty(i) })
+            }
+            Array(e, n) => {
+                let et = self.resolve_ty(e.deref(), env)?
+                let n = self.array_length(n.deref(), env)?
+                self.aggregate_type(TyKind.Array(et, n), t.span)
+            }
+            Slice(e) => {
+                let et = self.resolve_ty(e.deref(), env)?
+                Ok(self.types.intern(TyKind.Slice(et)))
+            }
+            Tuple(ts) => {
+                var v = Vec(u32).new()
+                for x in ts {
+                    v.push(self.resolve_ty(x, env)?)
+                }
+                self.aggregate_type(TyKind.Tuple(v), t.span)
+            }
+            Fn(ps, r) => self.resolve_fn_ty(ps, r, env, true, false, t.span)
+            FnPtr(ps, r, v) => self.resolve_fn_ty(ps, r, env, false, v, t.span)
+            Dyn(inner) => match inner.kind.clone() {
+                Fn(ps, r) => {
+                    let c = self.resolve_fn_ty(ps, r, env, true, false, t.span)?
+                    let sig = match self.types.kind(c) {
+                        Closure(s) => s.clone()
+                        _ => panic("closure type")
+                    }
+                    Ok(self.types.intern(TyKind.DynFn(sig)))
+                }
+                _ => {
+                    let tr = self.resolve_trait(env.module, inner.deref())?
+                    self.dyn_methods(tr, t.span)?
+                    Ok(self.types.intern(TyKind.Dyn(tr)))
+                }
+            }
+            Impl(_) => Err(ty_err(
+                t.span,
+                "`impl` is written only as the bound of a compile-time type parameter or as a function's result"
+            ))
+        }
+    }
+
+    // The methods of a trait that a `dyn` value can call, in the order of
+    // its table. Methods without `self`, or that take it with `sink`, are
+    // left out; a signature that names `Self` is an error.
+    pub fn dyn_methods(inout self, tr: u32, span: Span) -> Result(Vec(DynMethod), Diag) {
+        match self.dyn_methods_of.get(tr) {
+            Some(ms) => return Ok(ms.clone())
+            None => {}
+        }
+        let name = self.traits[tr as i64].name.clone()
+        self.types.trait_names.insert(tr, name.clone())
+        // A method's signature may name `dyn` of this trait again.
+        self.dyn_methods_of.insert(tr, Vec(DynMethod).new())
+        match self.dyn_methods_inner(tr, name, span) {
+            Ok(ms) => {
+                self.dyn_methods_of.insert(tr, ms.clone())
+                Ok(ms)
+            }
+            Err(d) => {
+                self.dyn_methods_of.remove(tr)
+                Err(d)
+            }
+        }
+    }
+
+    fn dyn_methods_inner(
+        inout self,
+        tr: u32,
+        name: String,
+        span: Span
+    ) -> Result(Vec(DynMethod), Diag) {
+        let decl = at(self.traits[tr as i64].decl)
+        if decl.params.len() > 0 {
+            return Err(ty_err(span, ("`dyn " + name.as_str() +
+                "`: a trait with parameters cannot be `dyn` yet").as_str()))
+        }
+        let env = Env.new(self.traits[tr as i64].module)
+        var out = Vec(DynMethod).new()
+        for item in decl.items {
+            let f = match item.kind {
+                Fn(f) => f.clone()
+                _ => continue
+            }
+            if f.params.len() == 0 || f.params[0].name != "self" ||
+                f.params[0].mode == ast.Mode.Sink {
+                continue
+            }
+            let fid = match self.traits[tr as i64].fns.get(f.name.as_str()) {
+                Some(x) => x
+                None => continue
+            }
+            var params = Vec(u32).new()
+            for i, p in f.params {
+                if i == 0 {
+                    continue
+                }
+                if p.mode == ast.Mode.Comptime {
+                    let m = "`dyn " + name.as_str() + "`: `" + f.name.as_str() +
+                        "` has a compile-time parameter, so it cannot be called through `dyn`"
+                    return Err(ty_err(p.span, m.as_str()))
+                }
+                let pt = match p.ty {
+                    Some(t) => t.clone()
+                    None => return Err(ty_err(p.span, "this parameter needs a type"))
+                }
+                let t = match self.resolve_ty(pt, env) {
+                    Ok(t) => t
+                    Err(_) => return Err(ty_err(p.span, ("`dyn " + name.as_str() +
+                        "`: the type of this parameter of `" + f.name.as_str() +
+                        "` must not depend on the type behind the `dyn` (`Self`)").as_str()))
+                }
+                params.push(self.param_local_ty(p.mode, t).0)
+            }
+            var ret = types.UNIT
+            match f.ret {
+                Some(r) => ret = match self.resolve_ty(r.clone(), env) {
+                    Ok(t) => t
+                    Err(_) => return Err(ty_err(r.span, ("`dyn " + name.as_str() +
+                        "`: the result of `" + f.name.as_str() +
+                        "` must not depend on the type behind the `dyn` (`Self`)").as_str()))
+                }
+                None => {}
+            }
+            match f.ret_mode {
+                Value => {}
+                _ => {
+                    let m = "`dyn " + name.as_str() + "`: `" + f.name.as_str() +
+                        "` returns a borrow, which a `dyn` call cannot yet"
+                    return Err(ty_err(f.name_span, m.as_str()))
+                }
+            }
+            out.push(DynMethod {
+                name: f.name.clone(),
+                fid: fid,
+                slot: out.len() +
+                    1,
+                mutable: f.params[0].mode == ast.Mode.Inout,
+                sig: types.Sig { params: params, ret: ret, c_abi: false, variadic: false }
+            })
+        }
+        Ok(out)
+    }
+
+    fn resolve_fn_ty(
+        inout self,
+        ps: Vec(ast.FnTyParam),
+        r: Option(Box(ast.Ty)),
+        env: Env,
+        closure: bool,
+        variadic: bool,
+        span: Span
+    ) -> Result(u32, Diag) {
+        var raw = Vec(u32).new()
+        var params = Vec(u32).new()
+        var c_abi = !closure
+        for x in ps {
+            let pt = self.resolve_ty(x.ty, env)?
+            raw.push(pt)
+            params.push(self.param_local_ty(x.mode, pt).0)
+            if x.mode != ast.Mode.Let || !self.c_type(pt) { c_abi = false }
+        }
+        let ret = match r {
+            Some(r) => self.resolve_ty(r.deref(), env)?
+            None => types.UNIT
+        }
+        if !(ret == types.UNIT || ret == types.NEVER || self.c_type(ret)) { c_abi = false }
+        if variadic && !c_abi { return Err(ty_err(
+            span,
+            "a variadic fnptr needs C-compatible value parameters and result"
+        )) }
+        if c_abi { params = raw }
+        let sig = types.Sig { params: params, ret: ret, c_abi: c_abi, variadic: variadic }
+        Ok(self.types.intern(if closure { TyKind.Closure(sig) } else { TyKind.FnPtr(sig) }))
+    }
+
+    fn resolve_path_ty(
+        inout self,
+        p: Vec(String),
+        args: Option(Vec(ast.Expr)),
+        env: Env,
+        span: Span
+    ) -> Result(u32, Diag) {
+        if p.len() == 1 && (p[0] == "WorldId" || p[0] == "WorldArena") {
+            let Some(a) = args else {
+                return Err(ty_err(span, "world types require a world binder"))
+            }
+            return self.world_type(p[0].as_str(), a, env, span)
+        }
+        let no_args = args.is_none()
+        match args {
+            Some(a) => {
+                if p.len() == 1 && is_reflect_ty(p[0].as_str()) &&
+                    self.lookup(env.module, p[0].as_str()).is_none() {
+                    return self.reflect_ty(p[0].as_str(), a, env, span)
+                }
+            }
+            None => {}
+        }
+        if p.len() == 1 && no_args {
+            match env.get(p[0].as_str()) {
+                Some(v) => return match v {
+                    Type(t) => Ok(t)
+                    _ => Err(ty_err(span, ("`" + p[0].as_str() +
+                        "` is a value, not a type").as_str()))
+                }
+                None => {}
+            }
+            if p[0] == "Self" {
+                return match env.self_ty {
+                    Some(t) => Ok(t)
+                    None => Err(ty_err(span, "`Self` is only defined in impls and traits"))
+                }
+            }
+            match Sema.builtin_ty(p[0].as_str()) {
+                Some(t) => {
+                    if self.lookup(env.module, p[0].as_str()).is_none() {
+                        return Ok(t)
+                    }
+                }
+                None => {}
+            }
+        }
+        // `T.Item`, `Self.Item`: an associated type.
+        if p.len() == 2 && no_args {
+            var base: Option(u32) = None
+            if p[0] == "Self" {
+                base = env.self_ty
+            } else {
+                match env.get(p[0].as_str()) {
+                    Some(Type(t)) => base = Some(t)
+                    _ => {}
+                }
+            }
+            match base {
+                Some(b) => return self.assoc_ty(b, p[1].as_str(), span)
+                None => {}
+            }
+        }
+        let sym = match self.lookup_path(env.module, p) {
+            Some((s, _)) => s
+            None => {
+                let d = ty_err(span, ("unknown type `" + join_path(p).as_str() + "`").as_str())
+                if p.len() != 1 { return Err(d) }
+                let n = p[0].as_str()
+                if n == "usize" || n == "isize" {
+                    return Err(d.note(None, "lengths and indices are `i64`"))
+                }
+                if n == "char" {
+                    return Err(d.note(
+                        None,
+                        "a byte is a `u8` (`'a'` is one); `std.utf8` decodes scalars as `u32`"
+                    ))
+                }
+                return Err(suggest.with_note(d, p[0].as_str(), self.type_names(env.module)))
+            }
+        }
+        match sym {
+            Adt(a) => {
+                let nparams = self.adts[a as i64].params().len()
+                let given = match args {
+                    Some(x) => x.len()
+                    None => 0
+                }
+                if nparams != given {
+                    var m = "`" + join_path(p).as_str() + "` takes "
+                    nparams.show(&m)
+                    m.push_str(" argument(s), ")
+                    given.show(&m)
+                    m.push_str(" given")
+                    return Err(ty_err(span, m.as_str()))
+                }
+                var cargs = Vec(CVal).new()
+                match args {
+                    Some(args) => {
+                        let params = self.adts[a as i64].params()
+                        let pm = self.adts[a as i64].module
+                        for i, prm in params {
+                            cargs.push(self.comptime_arg(prm, pm, args[i], env)?)
+                        }
+                    }
+                    None => {}
+                }
+                self.adt_instance(a, cargs, span)
+            }
+            Alias(i) => self.resolve_alias(i, span)
+            Family(i) => {
+                let Some(a) = args else { return Err(ty_err(
+                    span,
+                    "a type family takes one type argument"
+                )) }
+                if a.len() != 1 {
+                    return Err(ty_err(span, "a type family takes one type argument"))
+                }
+                let input = self.expr_ty(a[0], env)?
+                self.reduce_family(i, input, span)
+            }
+            _ => Err(ty_err(span, ("`" + join_path(p).as_str() + "` is not a type").as_str()))
+        }
+    }
+
+    pub fn resolve_alias(inout self, id: u32, span: Span) -> Result(u32, Diag) {
+        let i = id as i64
+        let previous = self.aliases[i].resolving_at
+        if previous == Some(self.alias_scope) { return Err(ty_err(span, "cyclic type alias")) }
+        let reducing = self.family_stack.len() > 0
+        if reducing {
+            // Retry aliases during reduction so an earlier successful use
+            // cannot hide a recursive call from the descent check.
+            self.family_step(span)?
+        } else {
+            match self.aliases[i].resolved {
+                Some(t) => return Ok(t)
+                None => {}
+            }
+            match self.aliases[i].resolved_here {
+                Some((scope, t)) if scope == self.alias_scope => return Ok(t)
+                _ => {}
+            }
+        }
+        let env = Env.new(self.aliases[i].module)
+        let rhs = at(self.aliases[i].ty)
+        self.aliases[i].resolving_at = Some(self.alias_scope)
+        let result = self.resolve_ty(rhs, env)
+        self.aliases[i].resolving_at = previous
+        // Inside a nominal definition an alias may resolve to a type whose
+        // fields are still being initialized. Cache completed expansions.
+        match move result {
+            Ok(t) => {
+                if !reducing {
+                    if self.alias_scope == 0 {
+                        self.aliases[i].resolved = Some(t)
+                    } else {
+                        self.aliases[i].resolved_here = Some((self.alias_scope, t))
+                    }
+                }
+                Ok(t)
+            }
+            Err(e) => Err(e)
+        }
+    }
+
+    // Evaluates the argument for a compile-time parameter declared in
+    // module `pm`.
+    pub fn comptime_arg(
+        inout self,
+        prm: ast.Param,
+        pm: u32,
+        arg: ast.Expr,
+        env: Env
+    ) -> Result(CVal, Diag) {
+        if self.param_is_type(prm, pm) {
+            return Ok(CVal.Type(self.expr_ty(arg, env)?))
+        }
+        let pty = match prm.ty {
+            Some(t) => self.resolve_ty(t, Env.new(pm))?
+            None => types.I64
+        }
+        let r = self.const_expr(arg, env, Some(pty))?
+        match r.c {
+            Int(v, _) => Ok(cval_integer(v, r.ty))
+            Bool(b) => Ok(CVal.Bool(b))
+            _ => Err(ty_err(
+                arg.span,
+                "a compile-time argument must be an integer, a bool or a type"
+            ))
+        }
+    }
+
+    // `comptime T: type`, `comptime T: Ord` and `comptime F: impl fn(A) -> R`
+    // take types.
+    pub fn param_is_type(self, prm: ast.Param, module: u32) -> bool {
+        match prm.ty {
+            Some(t) => match t.kind {
+                Impl(_) => true
+                Path(p, None) => {
+                    if p.len() == 1 && p[0] == "type" {
+                        return true
+                    }
+                    match self.lookup_path(module, p) {
+                        Some((Trait(_), _)) => true
+                        _ => false
+                    }
+                }
+                _ => false
+            }
+            None => false
+        }
+    }
+
+    // Bounds of a type parameter: the traits named as its type and after.
+    pub fn param_bounds(inout self, prm: ast.Param, module: u32) -> Result(Vec(u32), Diag) {
+        var out = Vec(u32).new()
+        match prm.ty {
+            Some(t) => match t.kind {
+                Path(p, None) => match self.lookup_path(module, p) {
+                    Some((Trait(id), _)) => out.push(id)
+                    _ => {}
+                }
+                Impl(inner) => match inner.kind {
+                    Fn(_, _) => {}
+                    _ => out.push(self.resolve_trait(module, inner.deref())?)
+                }
+                _ => {}
+            }
+            None => {}
+        }
+        for b in prm.bounds {
+            out.push(self.resolve_trait(module, b)?)
+        }
+        Ok(out)
+    }
+
+    // A type written as an expression: `Vec(i64)`, `*u8`, `[i64; 4]`.
+    pub fn expr_ty(inout self, e: ast.Expr, env: Env) -> Result(u32, Diag) {
+        match self.try_expr_ty(e, env)? {
+            Some(t) => Ok(t)
+            None => Err(ty_err(e.span, "expected a type"))
+        }
+    }
+
+    pub fn try_expr_ty(inout self, e: ast.Expr, env: Env) -> Result(Option(u32), Diag) {
+        let t = match e.kind {
+            Type(t) => self.resolve_ty(t, env)?
+            Unit => types.UNIT
+            Name(_) | Field(_, _) => {
+                let Some(p) = expr_path(e) else { return Ok(None) }
+                if !self.path_is_type(p, env) {
+                    return Ok(None)
+                }
+                self.resolve_path_ty(p, None, env, e.span)?
+            }
+            Call(callee, args) => {
+                let Some(p) = expr_path(callee.deref()) else { return Ok(None) }
+                match self.lookup_path(env.module, p) {
+                    Some((Adt(_), _)) | Some((Family(_), _)) => {
+                        if env.get(p[0].as_str()).is_some() {
+                            return Ok(None)
+                        }
+                        self.resolve_path_ty(p, Some(args.clone()), env, e.span)?
+                    }
+                    None => {
+                        if p.len() == 1 && (p[0] == "WorldId" || p[0] == "WorldArena") {
+                            return Ok(Some(self.world_type(p[0].as_str(), args, env, e.span)?))
+                        }
+                        if p.len() != 1 || !is_reflect_ty(p[0].as_str()) {
+                            return Ok(None)
+                        }
+                        self.reflect_ty(p[0].as_str(), args, env, e.span)?
+                    }
+                    _ => return Ok(None)
+                }
+            }
+            Unary(op, inner) => match op {
+                Deref => {
+                    let Some(t) = self.try_expr_ty(inner.deref(), env)? else { return Ok(None) }
+                    self.types.ptr(t)
+                }
+                _ => return Ok(None)
+            }
+            ArrayRepeat(el, n) => {
+                let Some(t) = self.try_expr_ty(el.deref(), env)? else { return Ok(None) }
+                let n = self.array_length(n.deref(), env)?
+                self.aggregate_type(TyKind.Array(t, n), e.span)?
+            }
+            Array(items) => {
+                if items.len() != 1 {
+                    return Ok(None)
+                }
+                let Some(t) = self.try_expr_ty(items[0], env)? else { return Ok(None) }
+                self.types.intern(TyKind.Slice(t))
+            }
+            Tuple(items) => {
+                var v = Vec(u32).new()
+                for i in items {
+                    match self.try_expr_ty(i, env)? {
+                        Some(t) => v.push(t)
+                        None => return Ok(None)
+                    }
+                }
+                self.aggregate_type(TyKind.Tuple(v), e.span)?
+            }
+            _ => return Ok(None)
+        }
+        Ok(Some(t))
+    }
+
+    // Whether a path names a type (and not a value) in this environment.
+    pub fn path_is_type(self, p: Vec(String), env: Env) -> bool {
+        if p.len() == 1 {
+            match env.get(p[0].as_str()) {
+                Some(v) => return match v {
+                    Type(_) => true
+                    _ => false
+                }
+                None => {}
+            }
+            if p[0] == "Self" {
+                return env.self_ty.is_some()
+            }
+            if Sema.builtin_ty(p[0].as_str()).is_some() &&
+                self.lookup(env.module, p[0].as_str()).is_none() {
+                return true
+            }
+        }
+        if p.len() == 2 {
+            if p[0] == "Self" {
+                return true
+            }
+            match env.get(p[0].as_str()) {
+                Some(Type(_)) => return true
+                _ => {}
+            }
+        }
+        match self.lookup_path(env.module, p) {
+            Some((Adt(_), _)) | Some((Alias(_), _)) | Some((Family(_), _)) => true
+            _ => false
+        }
+    }
+
+    pub fn adt_instance(inout self, decl: u32, args: Vec(CVal), span: Span) -> Result(u32, Diag) {
+        let key = inst_key(decl, args)
+        match self.adt_insts.get(key) {
+            Some(t) => return Ok(t)
+            None => {}
+        }
+        match self.divisor_markers {
+            Some(markers) => markers.check_numeric_args(decl, args, span)?
+            None => {}
+        }
+        if self.family_stack.len() > 0 {
+            self.check_family_arguments(args, span)?
+        }
+        if self.history.is_observe(decl) {
+            let projection = self.history.project(self.types, self.adt_args_of, args, span)?
+            let canonical = projection.key()
+            let t = match self.adt_insts.get(canonical) {
+                Some(t) => t
+                None => {
+                    let name = self.history.show(projection, self.types)
+                    self.adt_instance_body(
+                        projection.decl,
+                        Vec(CVal).new(),
+                        canonical,
+                        Some(name),
+                        span
+                    )?
+                }
+            }
+            self.adt_insts.insert(key, t)
+            return Ok(t)
+        }
+        if self.history.is_separation(decl) {
+            let (result, result_args) = self.history.separate(
+                self.types,
+                self.adt_args_of,
+                args,
+                span
+            )?
+            let t = self.adt_instance(result, result_args, span)?
+            self.adt_insts.insert(key, t)
+            return Ok(t)
+        }
+        match self.divisor_markers {
+            Some(markers) if decl == markers.class => {
+                let name = markers.classify(self.types, self.adt_args_of, args, span)?
+                let canonical = "divisor|" + name.as_str()
+                let t = match self.adt_insts.get(canonical) {
+                    Some(t) => t
+                    None => self.adt_instance_body(
+                        markers.index, Vec(CVal).new(), canonical, Some(name), span
+                    )?
+                }
+                self.adt_insts.insert(key, t)
+                return Ok(t)
+            }
+            Some(markers) if decl == markers.order => {
+                let (result, result_args) = markers.measure_order(
+                    self.types, self.adt_args_of, args, span
+                )?
+                let t = self.adt_instance(result, result_args, span)?
+                self.adt_insts.insert(key, t)
+                return Ok(t)
+            }
+            _ => {}
+        }
+        self.adt_instance_body(decl, args, key, None, span)
+    }
+
+    fn adt_instance_body(
+        inout self,
+        decl: u32,
+        args: Vec(CVal),
+        sink key: String,
+        sink display_name: Option(String),
+        span: Span
+    ) -> Result(u32, Diag) {
+        let module = self.adts[decl as i64].module
+        var name = self.adts[decl as i64].name.clone()
+        let is_std = self.module_name(module).starts_with("std.")
+        match move display_name {
+            Some(display) => name = display
+            None => {
+                if module != at(self.ast).root && at(self.ast).prelude != Some(module) && !is_std {
+                    name = self.module_name(module) + "." + name.as_str()
+                }
+            }
+        }
+        if args.len() > 0 {
+            var n = name.clone()
+            n.push('(')
+            let encoding = self.is_encoding_adt(decl)
+            for i, a in args {
+                if i > 0 {
+                    n.push_str(", ")
+                }
+                match a {
+                    Type(t) if encoding => n.push_str(self.types.show_bounded(t).as_str())
+                    _ => n.push_str(self.show_cval(a).as_str())
+                }
+            }
+            n.push(')')
+            name = n
+        }
+        let t = self.types.new_adt(name, decl)
+        let idx = self.types.adt_index(t).unwrap() as i64
+        self.types.adts[idx].linear = self.adts[decl as i64].is_linear
+        if self.lang.vec == Some(decl) || self.lang.boxed == Some(decl) {
+            match args.first() {
+                Some(Type(e)) => self.types.adts[idx].owned_element = Some(e)
+                _ => {}
+            }
+        }
+        self.adt_insts.insert(key.clone(), t)
+        self.adt_args_of.insert(t, args.clone())
+        // Fields belong to the nominal declaration. A family used in a
+        // field begins a new descent check even on first instantiation.
+        let previous_floor = self.family_floor
+        self.family_floor = self.family_stack.len()
+        let pending = self.pending_layouts.len()
+        let result = self.finish_adt_instance(t, decl, args, span)
+        self.family_floor = previous_floor
+        match result {
+            Ok(()) => {
+                if self.types.has_linear_decls { self.linear_instances.push((t, span)) }
+                Ok(t)
+            }
+            Err(e) => {
+                self.pending_layouts.truncate(pending)
+                self.adt_insts.remove(key)
+                self.adt_args_of.remove(t)
+                let idx = self.types.adt_index(t).unwrap() as i64
+                self.types.adts[idx].body = types.AdtBody.Pending
+                Err(e)
+            }
+        }
+    }
+
+    fn finish_adt_instance(
+        inout self,
+        t: u32,
+        decl: u32,
+        args: Vec(CVal),
+        span: Span
+    ) -> Result((), Diag) {
+        let module = self.adts[decl as i64].module
+        let params = self.adts[decl as i64].params()
+        let kind = self.adts[decl as i64].kind
+        var env = Env { module: module, names: Vec(EnvName).new(), self_ty: Some(t), world: None }
+        for i, p in params {
+            if i < args.len() {
+                env.push(p.name.as_str(), args[i].clone())
+            }
+        }
+        // An alias may refer back to this nominal type through one of its
+        // fields. The type is already interned, so retry the alias here.
+        let previous = self.alias_scope
+        self.alias_scope = t
+        let result = self.adt_body(kind, env, module)
+        self.alias_scope = previous
+        let body = result?
+        let idx = self.types.adt_index(t).unwrap() as i64
+        self.types.adts[idx].body = body
+        // A value's own type contains itself only through a pointer.
+        if self.contains_inline(t, t) {
+            return Err(ty_err(span, ("`" + self.types.show(t).as_str() +
+                "` contains itself; put the inner one in a `Box`").as_str()))
+        }
+        if self.family_stack.len() > 0 { self.check_family_type_size(t, span)? }
+        self.check_layout(t, span)?
+        if self.alias_scope == 0 && self.pending_layouts.len() > 0 {
+            for (ty, at) in mem.replace(&self.pending_layouts, Vec((u32, Span)).new()) {
+                checked_layout(&self.types, ty, at)?
+            }
+        }
+        self.check_linear_args(t, decl, args, span)?
+        var marked = self.adts[decl as i64].is_view
+        for d in self.adts[decl as i64].derives {
+            if d == "view" {
+                marked = true
+            }
+        }
+        var view_arg = false
+        // A divisor graph's edge tuple is compiler data. Looking for borrows
+        // in it would unfold shared tuple types before the divisor limit runs.
+        if !self.is_divisor_graph(decl) {
+            for a in args {
+                match a {
+                    Type(x) => {
+                        if self.types.is_view(x) {
+                            view_arg = true
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        self.types.adts[idx].view = marked || view_arg
+        self.types.adts[idx].interior = self.adts[decl as i64].is_interior
+        match self.lang.drop {
+            Some(dr) => {
+                if self.find_impl(dr, t)?.is_some() {
+                    self.types.adts[idx].has_drop = true
+                }
+            }
+            None => {}
+        }
+        self.types.reset_drop_cache()
+        Ok(())
+    }
+
+    fn check_linear_args(self, t: u32, decl: u32, args: Vec(CVal), span: Span) -> Result((), Diag) {
+        if !self.types.has_linear_decls || args.len() == 0 || self.lang.option == Some(decl) ||
+            self.lang.result == Some(decl) || self.lang.vec == Some(decl) ||
+            self.lang.boxed == Some(decl) {
+            return Ok(())
+        }
+        var linear = Vec(u32).new()
+        for arg in args {
+            let Type(x) = arg else { continue }
+            if self.types.is_linear(x) { linear.push(x) }
+        }
+        if linear.len() == 0 { return Ok(()) }
+        if self.linear_forbidden_adts.contains(decl) || self.types.has_raw_storage(t, linear) {
+            return Err(ty_err(span, ("`" + self.types.show(t).as_str() +
+                "` cannot hold a linear type argument").as_str()))
+        }
+        Ok(())
+    }
+
+    // Instances built through a recursive pointer can encounter a pending
+    // body. Recheck linear containment after those bodies have been filled in.
+    fn check_linear_instances(inout self) -> Result((), Diag) {
+        var i = 0
+        while i < self.linear_instances.len() {
+            let (t, span) = self.linear_instances[i]
+            i += 1
+            let a = self.types.adt_index(t).unwrap() as i64
+            let decl = self.types.adts[a].decl
+            let args = self.adt_args_of.get(t)
+            match args {
+                Some(args) => self.check_linear_args(t, decl, args, span)?
+                None => {}
+            }
+            if !self.types.is_linear(t) { continue }
+            for name in self.adts[decl as i64].derives {
+                if name == "Clone" || name == "Plain" || name == "Drop" {
+                    return Err(self.linear_impl_error(
+                        t,
+                        name.as_str(),
+                        self.adts[decl as i64].span
+                    ))
+                }
+            }
+            for tr in [self.lang.drop, self.lang.clone, self.lang.plain] {
+                let Some(tr) = tr else { continue }
+                let impls = self.traits[tr as i64].impls.clone()
+                for imp in impls {
+                    if self.linear_impl_allowed(imp, t) { continue }
+                    if self.match_impl(imp, t)?.is_some() {
+                        return Err(self.linear_impl_error(
+                            t, self.traits[tr as i64].name.as_str(), self.impls[imp as i64].span
+                        ))
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn check_linear_declarations(inout self) -> Result((), Diag) {
+        for i in 0..self.impls.len() {
+            let Some(tr) = self.impls[i].trait_id else { continue }
+            if self.lang.drop != Some(tr) && self.lang.clone != Some(tr) &&
+                self.lang.plain != Some(tr) { continue }
+            let module = self.impls[i].module
+            let decl = at(self.impls[i].decl)
+            if decl.params.len() > 0 {
+                let Some(a) = self.impl_head(module, decl.self_ty, decl.params) else { continue }
+                if self.adts[a as i64].is_linear {
+                    return Err(ty_err(
+                        self.impls[i].span,
+                        (
+                            "cannot implement `" + self.traits[tr as i64].name.as_str() +
+                                "` for linear type `" + self.adts[a as i64].name.as_str() + "`"
+                        ).as_str()
+                    ))
+                }
+                continue
+            }
+            let t = self.resolve_ty(decl.self_ty, Env.new(module))?
+            if self.types.is_linear(t) && !self.linear_impl_allowed(i as u32, t) {
+                return Err(self.linear_impl_error(
+                    t, self.traits[tr as i64].name.as_str(), self.impls[i].span
+                ))
+            }
+        }
+        for i in 0..self.consts.len() {
+            let module = self.consts[i].module
+            let decl = at(self.consts[i].decl)
+            match decl.ty {
+                Some(ty) => {
+                    let t = self.resolve_ty(ty, Env.new(module))?
+                    if self.types.is_linear(t) {
+                        return Err(ty_err(decl.value.span, "a constant cannot have a linear type"))
+                    }
+                }
+                None => { self.const_value(i as u32)? }
+            }
+        }
+        for i in 0..self.statics.len() {
+            let module = self.statics[i].module
+            let decl = at(self.statics[i].decl)
+            let Some(ty) = decl.ty else { continue }
+            let t = self.resolve_ty(ty, Env.new(module))?
+            if self.types.is_linear(t) {
+                return Err(ty_err(decl.value.span, "a static cannot have a linear type"))
+            }
+        }
+        Ok(())
+    }
+
+    fn linear_impl_allowed(self, imp: u32, t: u32) -> bool {
+        let module = self.impls[imp as i64].module
+        // Box and Vec have Drop for ordinary elements.
+        self.impls[imp as i64].trait_id == self.lang.drop && self.is_linear_storage(t, module)
+    }
+
+    pub fn is_linear_storage(self, t: u32, module: u32) -> bool {
+        let Some(a) = self.types.adt_index(t) else { return false }
+        let d = self.types.adts[a as i64].decl
+        (self.lang.vec == Some(d) || self.lang.boxed == Some(d)) &&
+            self.adts[d as i64].module == module
+    }
+
+    pub fn may_forget_linear_storage(self, id: u32, t: u32) -> bool {
+        if id as i64 >= self.inst_info.len() { return false }
+        let Some(info) = self.inst_info[id as i64] else { return false }
+        let f = self.fns[info.decl as i64]
+        if !self.is_linear_storage(t, f.module) || info.env.self_ty != Some(t) { return false }
+        let Owner.Impl(imp) = f.owner else { return false }
+        if self.impls[imp as i64].trait_id.is_some() { return false }
+        let a = self.types.adt_index(t).unwrap() as i64
+        let d = self.types.adts[a].decl
+        let name = at(f.decl).name.as_str()
+        // These methods transfer the elements, or check that there are
+        // none, before relinquishing the old container.
+        if self.lang.vec == Some(d) {
+            name == "into_empty" || name == "extend"
+        } else {
+            name == "unbox" || name == "map"
+        }
+    }
+
+    fn linear_impl_error(self, t: u32, trait_name: str, span: Span) -> Diag {
+        ty_err(span, ("cannot implement `" + trait_name + "` for linear type `" +
+            self.types.show(t).as_str() + "`").as_str())
+    }
+
+    pub fn check_linear_destructure(self, t: u32, module: u32, span: Span) -> Result((), Diag) {
+        let Some(a) = self.types.adt_index(t) else { return Ok(()) }
+        let d = self.types.adts[a as i64]
+        if d.linear && self.adts[d.decl as i64].module != module {
+            return Err(ty_err(span, ("linear type `" + d.name.as_str() +
+                "` can only be taken apart in its defining module").as_str()))
+        }
+        Ok(())
+    }
+
+    fn adt_body(inout self, kind: AdtKind, env: Env, module: u32) -> Result(types.AdtBody, Diag) {
+        Ok(match kind {
+            Struct(s) => {
+                var fs = Vec(types.FieldDef).new()
+                for f in at(s).fields {
+                    let ft = self.resolve_ty(f.ty, env)?
+                    self.check_storable(ft, f.ty.span)?
+                    fs.push(types.FieldDef { name: f.name.clone(), ty: ft, public: f.public ||
+                        module == at(self.ast).root })
+                }
+                types.AdtBody.Struct(fs)
+            }
+            Enum(e) => {
+                var vs = Vec(types.VariantDef).new()
+                for v in at(e).variants {
+                    var fs = Vec(u32).new()
+                    for f in v.fields {
+                        let ft = self.resolve_ty(f, env)?
+                        self.check_storable(ft, f.span)?
+                        fs.push(ft)
+                    }
+                    vs.push(types.VariantDef { name: v.name.clone(), fields: fs })
+                }
+                types.AdtBody.Enum(vs)
+            }
+        })
+    }
+
+    fn contains_inline(self, t: u32, target: u32) -> bool {
+        var stack = Vec(u32).new()
+        stack.push(t)
+        var seen = Map(u32, bool).new()
+        var first = true
+        loop {
+            let Some(x) = stack.pop() else { break }
+            if !first && x == target {
+                return true
+            }
+            first = false
+            if seen.contains(x) {
+                continue
+            }
+            seen.insert(x, true)
+            match self.types.kind(x) {
+                Tuple(ts) => {
+                    for y in ts {
+                        stack.push(y)
+                    }
+                }
+                Array(e, _) => stack.push(e)
+                Adt(i) => match self.types.adts[i as i64].body {
+                    Struct(fs) => {
+                        for f in fs {
+                            stack.push(f.ty)
+                        }
+                    }
+                    Enum(vs) => {
+                        for v in vs {
+                            for y in v.fields {
+                                stack.push(y)
+                            }
+                        }
+                    }
+                    Pending => {}
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
+    // A pointer can name a type whose inline fields mention the outer
+    // declaration. Retry these layouts once its fields are complete.
+    fn check_layout(inout self, t: u32, span: Span) -> Result((), Diag) {
+        match self.types.try_layout(t) {
+            Ok(_) => {}
+            Err(Pending) if self.alias_scope != 0 => self.pending_layouts.push((t, span))
+            Err(e) => return Err(layout_error(self.types, e, span))
+        }
+        Ok(())
+    }
+
+    pub fn aggregate_type(inout self, sink k: TyKind, span: Span) -> Result(u32, Diag) {
+        let t = self.types.intern(k)
+        self.check_layout(t, span)?
+        Ok(t)
+    }
+
+    // Types exist only while compiling, and cannot be stored.
+    pub fn check_storable(inout self, t: u32, span: Span) -> Result((), Diag) {
+        match self.types.kind(t) {
+            Type => Err(ty_err(span, "types exist only while compiling and cannot be stored"))
+            _ => Ok(())
+        }
+    }
+
+    pub fn show_cval(self, c: CVal) -> String {
+        match c {
+            World(w) => "world " + w.to_string().as_str()
+            Type(t) => self.types.show(t)
+            Int(i) => i.to_string()
+            UintHigh(i) => i.to_string()
+            Bool(b) => (if b { "true" } else { "false" }).to_string()
+            Function(f) => at(self.fns[f as i64].decl).name.clone()
+            Lambda(f, _) => {
+                var s = String.from("closure#")
+                f.show(&s)
+                s
+            }
+        }
+    }
+
+    pub fn assoc_ty(inout self, base: u32, name: str, span: Span) -> Result(u32, Diag) {
+        // Search every trait the type implements for an associated type of
+        // that name.
+        for tr in 0..self.traits.len() {
+            var has = false
+            for i in at(self.traits[tr].decl).items {
+                match i.kind {
+                    TypeAlias(n, _) => {
+                        if n == name {
+                            has = true
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if !has {
+                continue
+            }
+            match self.find_impl(tr as u32, base)? {
+                Some(hit) => {
+                    if hit.imp >= BUILTIN_IMPL {
+                        continue
+                    }
+                    let t = match self.impls[hit.imp as i64].assoc.get(name) {
+                        Some(x) => x
+                        None => continue
+                    }
+                    let env = self.impl_env(hit.imp, hit.args, base)
+                    return self.resolve_ty(at(t), env)
+                }
+                None => {}
+            }
+        }
+        Err(ty_err(span, ("`" + self.types.show(base).as_str() + "` has no associated type `" +
+            name + "`").as_str()))
+    }
+
+    pub fn impl_env(self, imp: u32, args: Vec(CVal), self_ty: u32) -> Env {
+        let ii = self.impls[imp as i64]
+        var env = Env {
+            module: ii.module,
+            names: Vec(EnvName).new(),
+            self_ty: Some(self_ty),
+            world: None
+        }
+        for i, p in at(ii.decl).params {
+            if i < args.len() {
+                env.push(p.name.as_str(), args[i].clone())
+            }
+        }
+        env
+    }
+
+    // ---- impls ----
+
+    // Matches an impl's type against a concrete type, binding the impl's
+    // parameters.
+    // Why `t` has no function `name` although an impl of its type has one:
+    // a bound of that impl that `t`'s arguments do not meet.
+    pub fn unmet_bound(inout self, t: u32, name: str) -> Result(Option(String), Diag) {
+        if self.types.adt_index(t).is_none() { return Ok(None) }
+        for imp in self.impl_candidates(t) {
+            if self.impls[imp as i64].fns.get(name).is_none() {
+                continue
+            }
+            let module = self.impls[imp as i64].module
+            let d = at(self.impls[imp as i64].decl)
+            let Some(binds) = self.bind_impl_head(imp, t)? else { continue }
+            for i, p in d.params {
+                match binds[i] {
+                    Some(Type(x)) => {
+                        for b in self.param_bounds(p, module)? {
+                            if self.find_impl(b, x)?.is_none() {
+                                let m = "`" + name + "` needs `" + p.name.as_str() + ": " +
+                                    self.traits[b as i64].name.as_str() + "`, and `" +
+                                    self.types.show(x).as_str() + "` is not `" +
+                                    self.traits[b as i64].name.as_str() + "`"
+                                return Ok(Some(m))
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    pub fn match_impl(inout self, imp: u32, t: u32) -> Result(Option(Vec(CVal)), Diag) {
+        match self.types.kind(t) {
+            WorldId(_) | WorldArena(_, _, _) => return Ok(None)
+            _ => {}
+        }
+        let module = self.impls[imp as i64].module
+        let decl = at(self.impls[imp as i64].decl)
+        let Some(binds) = self.bind_impl_head(imp, t)? else { return Ok(None) }
+        var args = Vec(CVal).new()
+        for i, b in binds {
+            match b {
+                Some(v) => args.push(v.clone())
+                None => return Err(ty_err(
+                    decl.params[i].span,
+                    "this impl parameter does not appear in the impl's type"
+                ))
+            }
+        }
+        // Bounds on the parameters.
+        for i, p in decl.params {
+            match args[i] {
+                Type(at) => {
+                    for b in self.param_bounds(p, module)? {
+                        if self.find_impl(b, at)?.is_none() {
+                            return Ok(None)
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(Some(args))
+    }
+
+    fn bind_impl_head(inout self, imp: u32, t: u32) -> Result(Option(Vec(Option(CVal))), Diag) {
+        let module = self.impls[imp as i64].module
+        let d = at(self.impls[imp as i64].decl)
+        var binds = Vec(Option(CVal)).new()
+        for _ in 0..d.params.len() { binds.push(None) }
+        var computed = false
+        if !self.match_ty(d.self_ty, t, d.params, module, &binds, &computed)? { return Ok(None) }
+        if computed {
+            // Other parts of the head can determine the arguments, but
+            // matching the result of a computation never determines them.
+            var env = Env.new(module)
+            for i, p in d.params {
+                let Some(v) = binds[i] else { return Ok(None) }
+                env.push(p.name.as_str(), v.clone())
+            }
+            if self.resolve_ty(d.self_ty, env).ok() != Some(t) { return Ok(None) }
+        }
+        Ok(Some(binds))
+    }
+
+    fn match_ty(
+        inout self,
+        pat: ast.Ty,
+        t: u32,
+        params: Vec(ast.Param),
+        module: u32,
+        inout binds: Vec(Option(CVal)),
+        inout computed: bool
+    ) -> Result(bool, Diag) {
+        match pat.kind {
+            Path(p, None) => {
+                if p.len() == 1 {
+                    match param_index(params, p[0].as_str()) {
+                        Some(i) => return Ok(bind_once(&binds, i, CVal.Type(t)))
+                        None => {}
+                    }
+                }
+            }
+            Path(p, Some(_)) => {
+                if self.computed_type_path(module, p) {
+                    computed = true
+                    return Ok(true)
+                }
+            }
+            _ => {}
+        }
+        let k = self.types.kind(t).clone()
+        match pat.kind {
+            Ptr(inner) => match k {
+                Ptr(x) => return self.match_ty(inner.deref(), x, params, module, &binds, &computed)
+                _ => {}
+            }
+            Ref(inner, m) => match k {
+                Ref(x) => {
+                    if !m {
+                        return self.match_ty(inner.deref(), x, params, module, &binds, &computed)
+                    }
+                }
+                RefMut(x) => {
+                    if m {
+                        return self.match_ty(inner.deref(), x, params, module, &binds, &computed)
+                    }
+                }
+                _ => {}
+            }
+            Slice(inner) => match k {
+                Slice(x) => return self.match_ty(
+                    inner.deref(),
+                    x,
+                    params,
+                    module,
+                    &binds,
+                    &computed
+                )
+                _ => {}
+            }
+            Array(inner, n) => match k {
+                Array(x, len) => {
+                    if !self.match_ty(inner.deref(), x, params, module, &binds, &computed)? {
+                        return Ok(false)
+                    }
+                    return self.match_val(n.deref(), CVal.Int(len as i128), params, module, &binds)
+                }
+                _ => {}
+            }
+            Tuple(ps) => match k {
+                Tuple(xs) => {
+                    if ps.len() != xs.len() {
+                        return Ok(false)
+                    }
+                    for i, p in ps {
+                        if !self.match_ty(p, xs[i], params, module, &binds, &computed)? {
+                            return Ok(false)
+                        }
+                    }
+                    return Ok(true)
+                }
+                _ => {}
+            }
+            Path(p, args) => match k {
+                Adt(i) => {
+                    let decl = self.types.adts[i as i64].decl
+                    match self.lookup_path(module, p) {
+                        Some((Adt(d), _)) => {
+                            if d != decl {
+                                return Ok(false)
+                            }
+                        }
+                        _ => return Ok(false)
+                    }
+                    var concrete = Vec(CVal).new()
+                    match self.adt_args_of.get(t) {
+                        Some(c) => concrete = c.clone()
+                        None => {}
+                    }
+                    var given = Vec(ast.Expr).new()
+                    match args {
+                        Some(a) => given = a.clone()
+                        None => {}
+                    }
+                    if given.len() != concrete.len() {
+                        return Ok(false)
+                    }
+                    for j, a in given {
+                        match concrete[j] {
+                            Type(ct) => {
+                                let Some(at) = expr_as_ty(a) else { return Ok(false) }
+                                if !self.match_ty(at, ct, params, module, &binds, &computed)? {
+                                    return Ok(false)
+                                }
+                            }
+                            v => {
+                                if !self.match_val(a, v.clone(), params, module, &binds)? {
+                                    return Ok(false)
+                                }
+                            }
+                        }
+                    }
+                    return Ok(true)
+                }
+                _ => {}
+            }
+            _ => {}
+        }
+        match self.resolve_ty(pat, Env.new(module)) {
+            Ok(pt) => Ok(pt == t)
+            Err(_) => Ok(false)
+        }
+    }
+
+    fn match_val(
+        inout self,
+        e: ast.Expr,
+        v: CVal,
+        params: Vec(ast.Param),
+        module: u32,
+        inout binds: Vec(Option(CVal))
+    ) -> Result(bool, Diag) {
+        match e.kind {
+            Name(n) => match param_index(params, n.as_str()) {
+                Some(i) => return Ok(bind_once(&binds, i, v))
+                None => {}
+            }
+            _ => {}
+        }
+        let r = self.const_expr(e, Env.new(module), None)?
+        Ok(match r.c {
+            Int(a, _) => v == cval_integer(a, r.ty)
+            Bool(a) => match v {
+                Bool(b) => a == b
+                _ => false
+            }
+            _ => false
+        })
+    }
+
+    // The impl of a trait for a type, with the impl's arguments.
+    pub fn find_impl(inout self, tr: u32, t: u32) -> Result(Option(ImplHit), Diag) {
+        match self.types.kind(t) {
+            WorldId(_) if self.lang.eq == Some(tr) || self.lang.hash == Some(tr) =>
+                return Ok(Some(ImplHit { imp: BUILTIN_IMPL, args: Vec(CVal).new() }))
+            _ => {}
+        }
+        if (self.lang.drop == Some(tr) || self.lang.clone == Some(tr) ||
+            self.lang.plain == Some(tr)) && self.types.is_linear(t) {
+                return Ok(None)
+            }
+        var key = String.new()
+        tr.show(&key)
+        key.push(',')
+        t.show(&key)
+        match self.impl_cache.get(key) {
+            Some(r) => return Ok(r.clone())
+            None => {}
+        }
+        // Marker traits the compiler implements.
+        let prelude = match at(self.ast).prelude {
+            Some(p) => p
+            None => 4294967295
+        }
+        if self.traits[tr as i64].module == prelude {
+            var known = true
+            var b = false
+            let name = self.traits[tr as i64].name.as_str()
+            let k = self.types.kind(t).clone()
+            if name == "Plain" {
+                let ty = match k {
+                    Type => true
+                    _ => false
+                }
+                b = self.types.is_plain(t) && !ty
+            } else if name == "Int" {
+                b = match k {
+                    Int(_) => true
+                    _ => false
+                }
+            } else if name == "Signed" {
+                b = match k {
+                    Int(i) => i.signed
+                    _ => false
+                }
+            } else if name == "Unsigned" {
+                b = match k {
+                    Int(i) => !i.signed
+                    _ => false
+                }
+            } else if name == "Float" {
+                b = match k {
+                    Float(_) => true
+                    _ => false
+                }
+            } else if name == "Number" {
+                b = match k {
+                    Int(_) | Float(_) => true
+                    _ => false
+                }
+            } else {
+                known = false
+            }
+            if known {
+                var r: Option(ImplHit) = None
+                if b {
+                    r = Some(ImplHit { imp: BUILTIN_IMPL, args: Vec(CVal).new() })
+                }
+                self.impl_cache.insert(key, r.clone())
+                return Ok(r)
+            }
+        }
+        self.impl_cache.insert(key.clone(), None)
+        var found: Option(ImplHit) = None
+        let impls = self.traits[tr as i64].impls.clone()
+        for imp in impls {
+            match self.match_impl(imp, t)? {
+                Some(args) => {
+                    found = Some(ImplHit { imp: imp, args: args })
+                    break
+                }
+                None => {}
+            }
+        }
+        if found.is_none() {
+            found = self.derived_impl(tr, t)
+        }
+        if found.is_none() {
+            found = self.tuple_impl(tr, t)?
+        }
+        if found.is_none() {
+            found = self.ref_impl(tr, t)?
+        }
+        self.impl_cache.insert(key, found.clone())
+        Ok(found)
+    }
+
+    // A tuple has the prelude's `Clone`, `Eq`, `Ord`, `Hash` and `Show`
+    // when each element does, with std.derive's bodies, as if derived.
+    fn tuple_impl(inout self, tr: u32, t: u32) -> Result(Option(ImplHit), Diag) {
+        let ts = match self.types.kind(t) {
+            Tuple(ts) => ts.clone()
+            _ => return Ok(None)
+        }
+        if ts.len() == 0 || self.lang.derived.is_none() {
+            return Ok(None)
+        }
+        let Some(prelude) = at(self.ast).prelude else { return Ok(None) }
+        let trait_info = self.traits[tr as i64]
+        let name = trait_info.name.as_str()
+        if trait_info.module != prelude ||
+            !(name == "Clone" || name == "Eq" || name == "Ord" || name == "Hash" || name == "Show") {
+            return Ok(None)
+        }
+        for e in ts {
+            if self.find_impl(tr, e)?.is_none() {
+                return Ok(None)
+            }
+        }
+        Ok(Some(ImplHit { imp: DERIVED_IMPL, args: Vec(CVal).new() }))
+    }
+
+    // A shared borrow `ref X` has the prelude's `Eq`, `Ord`, `Hash` and
+    // `Show` when `X` does, so that `println(map.get(k).unwrap())` and
+    // `f(v[i])` find them: a method called on a borrow is the borrowed
+    // value's. Not `Default`, which makes a `Self`; `Clone` of a borrow is
+    // its copy, as for every `Plain` type.
+    fn ref_impl(inout self, tr: u32, t: u32) -> Result(Option(ImplHit), Diag) {
+        let inner = match self.types.kind(t) {
+            Ref(x) => x
+            _ => return Ok(None)
+        }
+        let Some(prelude) = at(self.ast).prelude else { return Ok(None) }
+        let info = self.traits[tr as i64]
+        let name = info.name.as_str()
+        if info.module != prelude ||
+            !(name == "Eq" || name == "Ord" || name == "Hash" || name == "Show") {
+            return Ok(None)
+        }
+        self.find_impl(tr, inner)
+    }
+
+    // `#[derive(...)]` impls are written by the compiler; they are
+    // recorded as impl `DERIVED_IMPL`.
+    fn derived_impl(self, tr: u32, t: u32) -> Option(ImplHit) {
+        let Some(a) = self.types.adt_index(t) else { return None }
+        let decl = self.types.adts[a as i64].decl
+        for d in self.adts[decl as i64].derives {
+            if d == self.traits[tr as i64].name {
+                return Some(ImplHit { imp: DERIVED_IMPL, args: Vec(CVal).new() })
+            }
+        }
+        None
+    }
+
+    pub fn implements(inout self, tr: u32, t: u32) -> Result(bool, Diag) {
+        Ok(self.find_impl(tr, t)?.is_some())
+    }
+
+    // A method by name: inherent impls first, then traits the type
+    // implements. Returns the function declaration and its impl arguments
+    // (for a trait's default body: `Self`).
+    pub fn impl_candidates(self, t: u32) -> Vec(u32) {
+        var candidates = match self.types.adt_index(t) {
+            Some(a) => {
+                let decl = self.types.adts[a as i64].decl
+                self.adts[decl as i64].impls.clone()
+            }
+            None => self.other_impls.clone()
+        }
+        candidates.extend(self.computed_impls.clone())
+        candidates
+    }
+
+    pub fn find_method(inout self, t: u32, name: str) -> Result(Option(ImplHit), Diag) {
+        match self.types.kind(t) {
+            WorldId(_) => return Ok(self.world_id_method(t, name))
+            WorldArena(_, _, _) => return Ok(None)
+            _ => {}
+        }
+        let candidates = self.impl_candidates(t)
+        for imp in candidates {
+            let fid = match self.impls[imp as i64].fns.get(name) {
+                Some(x) => x
+                None => continue
+            }
+            match self.match_impl(imp, t)? {
+                Some(args) => return Ok(Some(ImplHit { imp: fid, args: args }))
+                None => {}
+            }
+        }
+        for tr in 0..self.traits.len() {
+            let default_fid = match self.traits[tr].fns.get(name) {
+                Some(x) => x
+                None => continue
+            }
+            let Some(hit) = self.find_impl(tr as u32, t)? else { continue }
+            if hit.imp == BUILTIN_IMPL {
+                continue
+            }
+            var body_fid = default_fid
+            if hit.imp != DERIVED_IMPL {
+                match self.impls[hit.imp as i64].fns.get(name) {
+                    Some(fid) => return Ok(Some(ImplHit { imp: fid, args: hit.args.clone() }))
+                    None => {}
+                }
+            } else {
+                // A derived method's body is std.derive's, written with
+                // reflection; methods it does not write are the trait's
+                // defaults.
+                match self.lang.derived {
+                    Some(d) => match self.traits[d as i64].fns.get(name) {
+                        Some(f) => body_fid = f
+                        None => {}
+                    }
+                    None => {}
+                }
+            }
+            var a = Vec(CVal).new()
+            a.push(CVal.Type(t))
+            return Ok(Some(ImplHit { imp: body_fid, args: a }))
+        }
+        Ok(None)
+    }
+
+    // The function that a trait's method runs for a type: the impl's, a
+    // derived one, or the trait's default.
+    pub fn trait_method(
+        inout self,
+        tr: u32,
+        t: u32,
+        name: str,
+        default_fid: u32
+    ) -> Result(Option(ImplHit), Diag) {
+        if (name == "eq" && self.lang.eq == Some(tr)) ||
+            (name == "hash" && self.lang.hash == Some(tr)) {
+            match self.world_id_method(t, name) {
+                Some(h) => return Ok(Some(h))
+                None => {}
+            }
+        }
+        let Some(hit) = self.find_impl(tr, t)? else { return Ok(None) }
+        if hit.imp == BUILTIN_IMPL {
+            return Ok(None)
+        }
+        var body_fid = default_fid
+        if hit.imp != DERIVED_IMPL {
+            match self.impls[hit.imp as i64].fns.get(name) {
+                Some(fid) => return Ok(Some(ImplHit { imp: fid, args: hit.args.clone() }))
+                None => {}
+            }
+        } else {
+            match self.lang.derived {
+                Some(d) => match self.traits[d as i64].fns.get(name) {
+                    Some(f) => body_fid = f
+                    None => {}
+                }
+                None => {}
+            }
+        }
+        var a = Vec(CVal).new()
+        a.push(CVal.Type(t))
+        Ok(Some(ImplHit { imp: body_fid, args: a }))
+    }
+
+    // ---- instances ----
+
+    // The environment of a function declaration given all its compile-time
+    // arguments: the impl's (or `Self` for a trait's) then its own. Also
+    // how many of the arguments that used.
+    pub fn fn_env(self, fid: u32, args: Vec(CVal)) -> (Env, i64) {
+        let info = self.fns[fid as i64]
+        var env = Env.new(info.module)
+        var used = 0
+        match info.owner {
+            Free => {}
+            Impl(imp) => {
+                for p in at(self.impls[imp as i64].decl).params {
+                    env.push(p.name.as_str(), args[used].clone())
+                    used += 1
+                }
+            }
+            Trait(_) => {
+                match args.first() {
+                    Some(Type(t)) => env.self_ty = Some(t)
+                    _ => {}
+                }
+                used = 1
+            }
+        }
+        (env, used)
+    }
+
+    pub fn fn_self_ty(inout self, fid: u32, inout env: Env) -> Result((), Diag) {
+        let companion = match self.erasure_companions.get(fid) {
+            Some(pair) => Some((pair.0, pair.1))
+            None => None
+        }
+        match companion {
+            Some((f, undo)) => {
+                let span = self.fns[fid as i64].span
+                self.erasure_signature(f, undo, &env, span)?
+            }
+            None => {}
+        }
+        match self.fns[fid as i64].owner {
+            Impl(imp) => {
+                let t = at(self.impls[imp as i64].decl).self_ty
+                let st = self.resolve_ty(t, env)?
+                if self.types.is_linear(st) && self.is_linear_storage(
+                    st,
+                    self.fns[fid as i64].module
+                ) {
+                    let a = self.types.adt_index(st).unwrap() as i64
+                    let name = at(self.fns[fid as i64].decl).name.as_str()
+                    if self.lang.vec == Some(self.types.adts[a].decl) &&
+                        (name == "clear" || name == "truncate" || name == "retain" ||
+                        name == "resize" || name == "dedup" || name == "into_iter") {
+                            return Err(ty_err(at(self.fns[fid as i64].decl).name_span,
+                                ("Vec." + name + " can discard linear elements").as_str()))
+                        }
+                }
+                match self.impls[imp as i64].trait_id {
+                    Some(tr) if (self.lang.drop == Some(tr) || self.lang.clone == Some(tr) ||
+                        self.lang.plain == Some(tr)) && self.types.is_linear(st) &&
+                        !self.linear_impl_allowed(imp, st) => {
+                        return Err(self.linear_impl_error(
+                            st, self.traits[tr as i64].name.as_str(), self.impls[imp as i64].span
+                        ))
+                    }
+                    _ => {}
+                }
+                env.self_ty = Some(st)
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn quantum_type(self, t: u32, name: str) -> bool {
+        let Some(m) = at(self.ast).quantum else { return false }
+        let Some(a) = self.types.adt_index(t) else { return false }
+        let Some(item) = self.lookup_in_module(m, name, false) else { return false }
+        let Sym.Adt(d) = item.sym else { return false }
+        self.types.adts[a as i64].decl == d
+    }
+
+    fn quantum_signature(inout self, decl: ast.FnDecl, env: Env) -> Result(bool, Diag) {
+        if at(self.ast).quantum.is_none() { return Ok(false) }
+        var quantum = false
+        var valid = decl.params.len() >= 2
+        for i, p in decl.params {
+            let Some(pt) = p.ty else { valid = false; continue }
+            let t = self.resolve_ty(pt, env)?
+            let circuit = self.quantum_type(t, "Circuit")
+            let qubit = self.quantum_type(t, "Qubit")
+            quantum = quantum || circuit || qubit
+            if i == 0 {
+                valid = valid && circuit && p.mode == ast.Mode.Inout
+            } else {
+                let mode = if i == decl.params.len() - 1 { ast.Mode.Inout } else { ast.Mode.Let }
+                valid = valid && qubit && p.mode == mode
+            }
+        }
+        if quantum && !valid {
+            return Err(ty_err(
+                decl.name_span,
+                "a qfree reversible function needs inout Circuit, shared Qubit controls, and inout Qubit scratch"
+            ))
+        }
+        Ok(quantum)
+    }
+
+    // The instance of a function for its compile-time arguments; its body
+    // is lowered later.
+    pub fn instance(inout self, fid: u32, args: Vec(CVal), span: Span) -> Result(u32, Diag) {
+        if self.types.has_world_types { self.world_specialization(fid, args, span)? }
+        let key = inst_key(fid, args)
+        match self.fn_insts.get(key) {
+            Some(id) => {
+                for i in self.inferring {
+                    if i == id { return Err(ty_err(
+                        span,
+                        "this function's result type (`impl ...`) comes from its body, which uses the function itself; write the result type"
+                    )) }
+                }
+                return Ok(id)
+            }
+            None => {}
+        }
+        if self.fn_insts.len() > 20000 {
+            return Err(ty_err(
+                span,
+                "too many instances of generic functions; does one instantiate itself forever?"
+            ))
+        }
+        let (var env, var used) = self.fn_env(fid, args)
+        self.fn_self_ty(fid, &env)?
+        if self.lang.dyn_box == Some(fid) {
+            match args.first() {
+                Some(Type(t)) if self.types.is_linear(t) =>
+                    return Err(ty_err(span, "`dyn_box` cannot erase a linear value"))
+                _ => {}
+            }
+        }
+        let decl = at(self.fns[fid as i64].decl)
+        let module = self.fns[fid as i64].module
+        let reversible = match self.fns[fid as i64].reversible {
+            Some((partner, inverse)) => {
+                let forward = if inverse { partner } else { fid }
+                Some(mir.Reversible {
+                    forward: forward,
+                    span: self.fns[forward as i64].span,
+                    inverse: inverse
+                })
+            }
+            None => None
+        }
+        var sink_ty: Option(u32) = None
+        // std.rt's i128 arithmetic helpers implement LLVM's libcall ABI,
+        // which is the internal one on Linux and the C one on Win64.
+        let uefi = match self.profile { Uefi => true, _ => false }
+        let c_signature = match decl.kind {
+            Normal => false
+            Export => uefi || self.module_name(module) != "std.rt"
+            Extern => true
+        }
+        for p in decl.params {
+            if p.mode == ast.Mode.Comptime {
+                if used >= args.len() {
+                    return Err(ty_err(span, "missing compile-time argument"))
+                }
+                env.push(p.name.as_str(), args[used].clone())
+                used += 1
+            }
+        }
+        let entry = self.world_entry(fid)
+        let helper = self.world_helper(fid)
+        if helper && env.world.is_none() {
+            return Err(ty_err(span, "a world-local helper requires an active world"))
+        }
+        let quantum = reversible.is_some() && self.quantum_signature(decl, env)?
+        var params = Vec(u32).new()
+        var pass = Vec(mir.ParamPass).new()
+        for p in decl.params {
+            if p.mode == ast.Mode.Comptime {
+                // A closure argument still passes its environment.
+                match env.get(p.name.as_str()) {
+                    Some(Lambda(_, _)) => {
+                        let ct = match p.ty {
+                            Some(pt) => self.resolve_ty(pt, env)?
+                            None => return Err(ty_err(p.span, "a closure parameter needs its type"))
+                        }
+                        params.push(ct)
+                        pass.push(mir.ParamPass.Value)
+                    }
+                    _ => {}
+                }
+                continue
+            }
+            let t = match p.ty {
+                Some(t) => self.resolve_ty(t, env)?
+                None => match env.self_ty {
+                    Some(t) => t
+                    None => return Err(ty_err(p.span, "`self` outside an impl"))
+                }
+            }
+            if entry && !worlds.entry_input(self.types, t, p.mode) {
+                return Err(ty_err(p.span, "type is not admitted in a world entry signature"))
+            }
+            if helper && self.is_world_owner(t) {
+                match self.types.kind(t) {
+                    WorldArena(_, _, _) if p.mode == ast.Mode.Let || p.mode == ast.Mode.Inout => {}
+                    _ => return Err(ty_err(p.span, "a helper may only borrow a world arena"))
+                }
+            }
+            let plain_mode = match p.mode { Let => true, _ => false }
+            if reversible.is_some() && !quantum {
+                match p.mode {
+                    Let => {
+                        if !self.types.is_int(t) &&
+                            (
+                            self.types.is_scalar(t) || self.types.is_view(t) ||
+                                !self.types.is_plain(
+                                t
+                            )
+                        ) {
+                            return Err(ty_err(
+                                p.span,
+                                "a reversible function's read-only parameters must be integers or Copy aggregates"
+                            ))
+                        }
+                    }
+                    _ => {
+                        if self.types.is_view(t) {
+                            return Err(ty_err(
+                                p.span,
+                                "a reversible state parameter cannot be a view"
+                            ))
+                        }
+                        if p.mode == ast.Mode.Sink { sink_ty = Some(t) }
+                    }
+                }
+            }
+            if c_signature && (!plain_mode || !self.c_type(t)) {
+                return Err(ty_err(
+                    p.span,
+                    "C parameters must be C-compatible value types: integers, floats, bool, raw pointers, C fnptr types or plain C-layout structs"
+                ))
+            }
+            let lp = if c_signature {
+                (t, mir.ParamPass.Value)
+            } else {
+                self.param_local_ty(p.mode, t)
+            }
+            params.push(lp.0)
+            pass.push(lp.1)
+        }
+        // `-> impl Trait`: the body decides, once the function exists.
+        var opaque: Option(ast.Ty) = None
+        match decl.ret {
+            Some(t) => match t.kind {
+                Impl(inner) => {
+                    let by_value = match decl.ret_mode { Value => true, _ => false }
+                    if c_signature || !by_value {
+                        return Err(ty_err(
+                            t.span,
+                            "an `impl` result is a value of a jihoo function, not `ref`, `inout` or C"
+                        ))
+                    }
+                    opaque = Some(inner.deref().clone())
+                }
+                _ => {}
+            }
+            None => {}
+        }
+        let ret_t = if opaque.is_some() {
+            types.UNIT
+        } else {
+            match decl.ret {
+                Some(t) => self.resolve_ty(t, env)?
+                None => types.UNIT
+            }
+        }
+        let value_ret = match decl.ret_mode { Value => true, _ => false }
+        if entry && (!value_ret || opaque.is_some() || !worlds.entry_result(self.types, ret_t)) {
+            return Err(ty_err(
+                decl.name_span,
+                "a world entry must return a world-free scalar or unit"
+            ))
+        }
+        if helper && (opaque.is_some() || self.is_world_owner(ret_t)) {
+            return Err(ty_err(
+                decl.name_span,
+                "a world helper cannot return arena authority or an opaque type"
+            ))
+        }
+        if reversible.is_some() &&
+            (!value_ret || ret_t != sink_ty.unwrap_or(types.UNIT) || opaque.is_some() ||
+            (sink_ty.is_some() && decl.ret.is_none())) {
+                let msg = if sink_ty.is_some() {
+                    "a reversible `sink` parameter requires a same-type by-value result"
+                } else {
+                    "a reversible function without a `sink` parameter must return unit"
+                }
+                return Err(ty_err(decl.name_span, msg))
+            }
+        if c_signature && (!value_ret ||
+            !(ret_t == types.UNIT || ret_t == types.NEVER || self.c_type(ret_t))) {
+                return Err(ty_err(
+                    decl.name_span,
+                    "C results must be C-compatible value types, () or never; views, owned types, tuples and enums cannot cross the C boundary"
+                ))
+            }
+        let ret = match decl.ret_mode {
+            Value => ret_t
+            Ref => self.types.refty(ret_t)
+            Inout => self.types.refmut(ret_t)
+        }
+        let id = self.out.len() as u32
+        let mname = self.module_name(module).to_string()
+        let owner = self.fns[fid as i64].owner
+        var name = match owner {
+            Free => decl.name.clone()
+            _ => {
+                var n = String.new()
+                match env.self_ty {
+                    Some(t) => n.push_str(self.types.show(t).as_str())
+                    None => {}
+                }
+                n.push('.')
+                n.push_str(decl.name.as_str())
+                n
+            }
+        }
+        let skip = match owner {
+            Free => 0
+            Impl(imp) => at(self.impls[imp as i64].decl).params.len()
+            Trait(_) => 1
+        }
+        if args.len() > skip {
+            name.push('(')
+            for i in skip..args.len() {
+                if i > skip {
+                    name.push_str(", ")
+                }
+                name.push_str(self.show_cval(args[i]).as_str())
+            }
+            name.push(')')
+        }
+        var linkage = mir.Linkage.Internal
+        var symbol = String.new()
+        match decl.kind {
+            Extern => {
+                linkage = mir.Linkage.Extern
+                symbol = decl.name.clone()
+            }
+            Export => {
+                linkage = if mname == "std.rt" || mname == "std.wasi" || mname == "std.wasm_rt" {
+                    mir.Linkage.Runtime
+                } else {
+                    mir.Linkage.Export
+                }
+                symbol = decl.name.clone()
+            }
+            Normal => {
+                symbol = mname + "." + sanitize(name.as_str()).as_str() + "."
+                id.show(&symbol)
+            }
+        }
+        let normal = match decl.kind {
+            Normal => true
+            _ => false
+        }
+        if !normal && args.len() > 0 {
+            return Err(ty_err(decl.name_span, "extern and export functions cannot be generic"))
+        }
+        match self.erasure_annotations.get(fid) {
+            Some(a) => if (params[0] != types.U8 && params[0] != types.U16) ||
+                erasure.domain(ret) == 0 {
+                return Err(ty_err(
+                    a.span,
+                    "erasure signature must take u8 or u16 and return bool, u8 or u16"
+                ))
+            }
+            None => {}
+        }
+        let returns_ref = match decl.ret_mode {
+            Value => false
+            _ => true
+        }
+        self.out.push(mir.Function {
+            symbol: symbol
+            name: name
+            sig: types.Sig { params: params, ret: ret, c_abi: c_signature, variadic: decl.variadic }
+            pass: pass
+            body: None
+            linkage: linkage
+            variadic: decl.variadic
+            returns_ref: returns_ref
+            reversible: reversible
+            span: decl.name_span
+        })
+        let from: Option(u32) = if self.stack.len() > 0 {
+            Some(self.stack[self.stack.len() - 1])
+        } else {
+            None
+        }
+        self.inst_info.push(Some(InstInfo { decl: fid, env: env.clone(), at: span, from: from }))
+        self.fn_insts.insert(key, id)
+        if quantum { self.quantum_reversible.insert(fid) }
+        let is_extern = match decl.kind {
+            Extern => true
+            _ => false
+        }
+        if !normal {
+            self.link_symbol(id, is_extern)?
+        }
+        if !is_extern {
+            if decl.body.is_none() {
+                return Err(ty_err(decl.name_span, "this function needs a body"))
+            }
+            self.queue.push(Pending { id: id, decl: fid, env: env.clone() })
+        }
+        match opaque {
+            Some(bound) => self.infer_opaque(id, fid, env, bound)?
+            None => {}
+        }
+        Ok(id)
+    }
+
+    // An `export fn` defines its C symbol once in the program, and an
+    // `extern fn` of the same symbol (in any module) calls that definition,
+    // so it must declare the same signature.
+    fn link_symbol(inout self, id: u32, is_extern: bool) -> Result((), Diag) {
+        let symbol = self.out[id as i64].symbol.clone()
+        let span = self.out[id as i64].span
+        if is_extern {
+            match self.exports.get(symbol.clone()) {
+                Some(def) => {
+                    if !self.same_c_sig(id, def) {
+                        return Err(ty_err(
+                            span,
+                            (
+                                "`" + symbol.as_str() +
+                                    "` is declared with a different signature than its `export fn`"
+                            ).as_str()
+                        ))
+                    }
+                }
+                None => {}
+            }
+            return Ok(())
+        }
+        if self.exports.contains(symbol.clone()) {
+            return Err(ty_err(span, ("`" + symbol.as_str() + "` is defined twice").as_str()))
+        }
+        for i in 0..id {
+            let declared = match self.out[i as i64].linkage {
+                Extern => self.out[i as i64].symbol == symbol
+                _ => false
+            }
+            if declared && !self.same_c_sig(i, id) {
+                return Err(ty_err(self.out[i as i64].span, ("`" + symbol.as_str() +
+                    "` is declared with a different signature than its `export fn`").as_str()))
+            }
+        }
+        self.exports.insert(symbol, id)
+        Ok(())
+    }
+
+    fn same_c_sig(self, a: u32, b: u32) -> bool {
+        let fa = self.out[a as i64]
+        let fb = self.out[b as i64]
+        if fa.sig.c_abi != fb.sig.c_abi || fa.sig.variadic != fb.sig.variadic ||
+            fa.sig.ret != fb.sig.ret || fa.sig.params.len() != fb.sig.params.len() {
+            return false
+        }
+        for i, t in fa.sig.params {
+            if t != fb.sig.params[i] || fa.pass[i] != fb.pass[i] {
+                return false
+            }
+        }
+        true
+    }
+
+    // Lowers the body of a function declared `-> impl ...` to learn its
+    // result type, and checks the type against what `impl` names.
+    fn infer_opaque(
+        inout self,
+        id: u32,
+        fid: u32,
+        sink env: Env,
+        bound: ast.Ty
+    ) -> Result((), Diag) {
+        let bound_env = env.clone()
+        let hint = match bound.kind {
+            Fn(_, _) => Some(self.resolve_ty(bound, bound_env)?)
+            _ => None
+        }
+        self.inferring.push(id)
+        self.stack.push(id)
+        let r = self.infer_result(id, fid, env, hint)
+        self.stack.pop()
+        let _ = self.inferring.pop()
+        let rt = r?
+        self.out[id as i64].sig.ret = rt
+        let (fits, wanted) = match bound.kind {
+            Fn(_, _) => {
+                let want = self.resolve_ty(bound, bound_env)?
+                (self.callable_as(rt, want), "a closure of type `" +
+                    self.types.show(want).as_str() + "`")
+            }
+            _ => {
+                let tr = self.resolve_trait(bound_env.module, bound)?
+                (self.implements(tr, rt)?, "of a type that implements `" +
+                    self.traits[tr as i64].name.as_str() + "`")
+            }
+        }
+        if !fits {
+            let decl = at(self.fns[fid as i64].decl)
+            return Err(ty_err(decl.name_span, ("this function's body gives `" +
+                self.types.show(rt).as_str() + "`, not a value " + wanted.as_str()).as_str()))
+        }
+        Ok(())
+    }
+
+    // Whether this type can cross a C function boundary by value.
+    pub fn c_type(self, t: u32) -> bool {
+        self.types.c_type(t)
+    }
+
+    // How a jihoo parameter is held: by value, owned, or borrowed.
+    pub fn param_local_ty(inout self, mode: ast.Mode, t: u32) -> (u32, mir.ParamPass) {
+        match mode {
+            Let => {
+                let view = match self.types.kind(t) {
+                    Str | Slice(_) | Closure(_) => true
+                    _ => false
+                }
+                if self.types.is_scalar(t) || view {
+                    (t, mir.ParamPass.Value)
+                } else {
+                    (self.types.refty(t), mir.ParamPass.Borrow)
+                }
+            }
+            Inout => (self.types.refmut(t), mir.ParamPass.Borrow)
+            Sink => {
+                if self.types.is_scalar(t) {
+                    (t, mir.ParamPass.Value)
+                } else {
+                    (t, mir.ParamPass.Owned)
+                }
+            }
+            Comptime => (t, mir.ParamPass.Value)
+        }
+    }
+
+    pub fn next_lambda(inout self) -> u32 {
+        self.lambda_count += 1
+        self.lambda_count
+    }
+
+    pub fn run(inout self) -> Result((), Diag) {
+        while self.queue_head < self.queue.len() {
+            let i = self.queue_head
+            self.queue_head += 1
+            let id = self.queue[i].id
+            let decl = self.queue[i].decl
+            let env = self.queue[i].env.clone()
+            if self.out[id as i64].body.is_some() { continue }
+            self.stack.push(id)
+            let r = self.lower_fn(id, decl, env)
+            self.stack.pop()
+            match r {
+                Ok(_) => {}
+                Err(d) => {
+                    let d = self.with_origin(d, id)
+                    // One error of a generic body, not one per instance.
+                    var seen = false
+                    for e in self.errors {
+                        if e.span.file == d.span.file && e.span.lo == d.span.lo && e.msg == d.msg {
+                            seen = true
+                        }
+                    }
+                    if !seen {
+                        self.errors.push(d)
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn prepare_const_fn(inout self, id: u32, span: Span) -> Result((), Diag) {
+        if self.out[id as i64].body.is_some() { return Ok(()) }
+        match self.out[id as i64].linkage { Extern => return Ok(()), _ => {} }
+        for active in self.stack {
+            if active == id { return Err(ty_err(
+                span,
+                "compile-time evaluation depends on a function currently being compiled"
+            )) }
+        }
+        // Pending stores its environment by value; take a copy before
+        // lower_fn can append more instances to the queue.
+        for pending in self.queue {
+            if pending.id == id {
+                let decl = pending.decl
+                let env = pending.env.clone()
+                self.stack.push(id)
+                let result = self.lower_fn(id, decl, env)
+                self.stack.pop()
+                return result
+            }
+        }
+        Err(ty_err(span, "compile-time function has no body"))
+    }
+
+    // Notes on where a generic instance came from: each instance up the
+    // chain of uses, with the place that asked for it.
+    fn with_origin(self, sink d: Diag, id: u32) -> Diag {
+        var d = d
+        var cur = id
+        for _ in 0..8 {
+            if cur as i64 >= self.inst_info.len() {
+                break
+            }
+            let (at, from) = match self.inst_info[cur as i64] {
+                Some(info) => {
+                    if info.env.names.len() == 0 && info.env.self_ty.is_none() &&
+                        info.env.world.is_none() {
+                        break
+                    }
+                    (info.at, info.from)
+                }
+                None => break
+            }
+            // Instances made for the program itself were used nowhere.
+            if at.file == 0 && at.lo == 0 && at.hi == 0 {
+                break
+            }
+            let msg = "in the instance `" + self.out[cur as i64].name.as_str() + "`, used here"
+            d = d.note(Some(at), msg.as_str())
+            match from {
+                Some(f) => cur = f
+                None => break
+            }
+        }
+        d
+    }
+
+    // ---- compile-time values (consts.rs) ----
+
+    pub fn const_int(inout self, e: ast.Expr, env: Env) -> Result(i128, Diag) {
+        let r = self.const_expr(e, env, Some(types.I64))?
+        match r.c {
+            Int(v, _) if r.ty == types.U128 && v < 0 => {
+                Err(ty_err(e.span, "compile-time integer does not fit in i128"))
+            }
+            Int(v, _) => Ok(v)
+            _ => Err(ty_err(e.span, "expected a compile-time integer"))
+        }
+    }
+
+    // An array's length has to fit the i64 length and index types.
+    pub fn array_length(inout self, e: ast.Expr, env: Env) -> Result(u64, Diag) {
+        let r = self.const_expr(e, env, Some(types.I64))?
+        let Const.Int(n, _) = r.c else {
+            return Err(ty_err(e.span, "expected a compile-time integer"))
+        }
+        // A u128 constant is stored as its bits, including the sign bit.
+        if n < 0 && r.ty != types.U128 {
+            return Err(ty_err(e.span, "an array's length cannot be negative"))
+        }
+        if n as u128 > 9223372036854775807 {
+            return Err(ty_err(e.span, "an array's length does not fit in `i64`"))
+        }
+        Ok(n as u64)
+    }
+
+    // Whether `v` is a value of `t`. A 128-bit constant is its value's bit
+    // pattern (a `u128` past `i128::MAX` is negative here); every such
+    // pattern fits, except a negative literal for a `u128`.
+    pub fn int_fits(self, v: i128, t: u32) -> bool {
+        let Some(i) = self.types.int(t) else { return false }
+        if i.bits == 128 {
+            return i.signed || v >= 0
+        }
+        let one: i128 = 1
+        if i.signed {
+            let lim = one << (i.bits - 1)
+            v >= 0 - lim && v < lim
+        } else {
+            v >= 0 && v < (one << i.bits)
+        }
+    }
+
+    // Whether a literal's magnitude fits in `t`: up to 2^128 - 1 for
+    // `u128`, 2^127 - 1 for `i128`. Constants hold the bits as an `i128`.
+    pub fn lit_fits(self, v: u128, t: u32) -> bool {
+        let Some(i) = self.types.int(t) else { return false }
+        if i.bits == 128 && !i.signed {
+            return true
+        }
+        v >> 127 == 0 && self.int_fits(v as i128, t)
+    }
+
+    // Whether minus a literal's magnitude fits in `t`, a signed type:
+    // down to -2^127 for `i128`.
+    pub fn neg_lit_fits(self, v: u128, t: u32) -> bool {
+        let Some(i) = self.types.int(t) else { return false }
+        if i.bits == 128 && i.signed {
+            return v <= (1 as u128) << 127
+        }
+        v >> 127 == 0 && self.int_fits(0 - (v as i128), t)
+    }
+
+    // Wraps an integer to its type's width, sign-extending signed types.
+    pub fn wrap_int(self, v: i128, t: u32) -> i128 {
+        let Some(i) = self.types.int(t) else { return v }
+        let one: i128 = 1
+        let m = if i.bits == 128 { v } else { v & ((one << i.bits) - 1) }
+        if i.signed && i.bits < 128 && (m >> (i.bits - 1)) & 1 == 1 {
+            m - (one << i.bits)
+        } else {
+            m
+        }
+    }
+
+    pub fn const_value(inout self, id: u32) -> Result(TypedConst, Diag) {
+        match self.consts[id as i64].value {
+            Some(v) => return Ok(v.clone())
+            None => {}
+        }
+        if self.consts[id as i64].busy {
+            return Err(ty_err(
+                self.consts[id as i64].span,
+                "this constant's value depends on itself"
+            ))
+        }
+        self.consts[id as i64].busy = true
+        let r = self.eval_const(id)
+        // Cleared on failure too, so that a later use of a constant that
+        // failed reports its error again (once, as errors are deduplicated)
+        // instead of a cycle.
+        self.consts[id as i64].busy = false
+        let v = r?
+        self.consts[id as i64].value = Some(v.clone())
+        Ok(v)
+    }
+
+    fn eval_const(inout self, id: u32) -> Result(TypedConst, Diag) {
+        let decl = at(self.consts[id as i64].decl)
+        let env = Env.new(self.consts[id as i64].module)
+        var exp: Option(u32) = None
+        match decl.ty {
+            Some(t) => exp = Some(self.resolve_ty(t, env)?)
+            None => {}
+        }
+        match exp {
+            Some(t) if self.types.is_linear(t) => {
+                return Err(ty_err(decl.value.span, "a constant cannot have a linear type"))
+            }
+            _ => {}
+        }
+        let v = self.const_expr(decl.value, env, exp)?
+        if self.types.is_linear(v.ty) {
+            return Err(ty_err(decl.value.span, "a constant cannot have a linear type"))
+        }
+        match exp {
+            Some(t) => {
+                if v.ty != t {
+                    return Err(ty_err(decl.value.span, self.expected_found(t, v.ty).as_str()))
+                }
+            }
+            None => {}
+        }
+        Ok(v)
+    }
+
+    pub fn const_expr(
+        inout self,
+        e: ast.Expr,
+        env: Env,
+        exp: Option(u32)
+    ) -> Result(TypedConst, Diag) {
+        if self.types.has_world_types && env.world.is_none() {
+            match self.world_const_env(env) {
+                Some(confined) => return self.const_expr(e, confined, exp)
+                None => {}
+            }
+        }
+        var exp_int: Option(u32) = None
+        var exp_float: Option(u32) = None
+        match exp {
+            Some(t) => {
+                if self.types.is_int(t) {
+                    exp_int = Some(t)
+                }
+                if self.types.is_float(t) {
+                    exp_float = Some(t)
+                }
+            }
+            None => {}
+        }
+        match e.kind {
+            Comptime(inner) => self.const_expr(inner.deref(), env, exp)
+            Int(v) => {
+                match exp_float {
+                    Some(t) => {
+                        let f = exact_int_float(v, false, t, e.span)?
+                        return Ok(TypedConst { c: Const.Float(f, t), ty: t })
+                    }
+                    None => {}
+                }
+                let t = exp_int.unwrap_or(types.I64)
+                if !self.lit_fits(v, t) {
+                    var m = String.new()
+                    v.show(&m)
+                    m.push_str(" does not fit in `")
+                    m.push_str(self.types.show(t).as_str())
+                    m.push('`')
+                    return Err(ty_err(e.span, m.as_str()))
+                }
+                Ok(TypedConst { c: Const.Int(v as i128, t), ty: t })
+            }
+            Char(c) => {
+                let t = exp_int.unwrap_or(types.U8)
+                Ok(TypedConst { c: Const.Int(c as i128, t), ty: t })
+            }
+            Float(wide, narrow) => {
+                let t = exp_float.unwrap_or(types.F64)
+                let v = if t == types.F32 { narrow as f64 } else { wide }
+                Ok(TypedConst { c: Const.Float(v, t), ty: t })
+            }
+            Bool(b) => Ok(TypedConst { c: Const.Bool(b), ty: types.BOOL })
+            Str(s) => Ok(TypedConst { c: Const.Str(s.clone()), ty: types.STR })
+            Unit => Ok(TypedConst { c: Const.Zst(types.UNIT), ty: types.UNIT })
+            Name(n) => {
+                if n == "null" && env.get(n.as_str()).is_none() {
+                    match exp {
+                        Some(t) => {
+                            if self.types.is_ptr(t) {
+                                return Ok(TypedConst { c: Const.Null(t), ty: t })
+                            }
+                        }
+                        None => {}
+                    }
+                }
+                match env.get(n.as_str()) {
+                    Some(v) => return match v {
+                        Int(i) => {
+                            let t = exp_int.unwrap_or(types.I64)
+                            Ok(TypedConst { c: Const.Int(i, t), ty: t })
+                        }
+                        UintHigh(i) => Ok(TypedConst {
+                            c: Const.Int(i as i128, types.U128), ty: types.U128
+                        })
+                        Bool(b) => Ok(TypedConst { c: Const.Bool(b), ty: types.BOOL })
+                        _ => Err(ty_err(e.span, ("`" + n.as_str() +
+                            "` is not a constant value").as_str()))
+                    }
+                    None => {}
+                }
+                match self.lookup(env.module, n.as_str()) {
+                    Some(Const(c)) => return self.const_value(c)
+                    _ => {}
+                }
+                // A variant of the expected enum, such as `None`.
+                if self.variant_owner(exp, n.as_str())?.is_some() {
+                    return self.eval_const_expr(e, env, exp)
+                }
+                Err(ty_err(
+                    e.span,
+                    ("`" + n.as_str() + "` is not a compile-time constant").as_str()
+                ))
+            }
+            Field(_, _) => {
+                let Some(p) = expr_path(e) else { return self.eval_const_expr(e, env, exp) }
+                match self.lookup_path(env.module, p) {
+                    Some((Const(c), _)) => self.const_value(c)
+                    _ => self.eval_const_expr(e, env, exp)
+                }
+            }
+            Unary(op, inner) => match op {
+                Neg => {
+                    // `-128` is an `i8` although 128 is not, as in `let`.
+                    match inner.kind {
+                        Int(v) => {
+                            match exp_float {
+                                Some(t) => {
+                                    let f = exact_int_float(v, true, t, e.span)?
+                                    return Ok(TypedConst { c: Const.Float(f, t), ty: t })
+                                }
+                                None => {}
+                            }
+                            let t = exp_int.unwrap_or(types.I64)
+                            if self.neg_lit_fits(v, t) {
+                                let n = 0 -% (v as i128)
+                                return Ok(TypedConst { c: Const.Int(n, t), ty: t })
+                            }
+                        }
+                        _ => {}
+                    }
+                    let r = self.const_expr(inner.deref(), env, exp)?
+                    match r.c {
+                        Int(v, t) => {
+                            let signed = match self.types.int(t) {
+                                Some(i) => i.signed
+                                None => false
+                            }
+                            if !signed {
+                                return Err(ty_err(e.span, "only signed integers can be negated"))
+                            }
+                            let bits = self.types.int(t).unwrap().bits
+                            let minimum = if bits == 128 {
+                                1 as i128 << 127
+                            } else {
+                                0 - (1 as i128 << (bits - 1))
+                            }
+                            if v == minimum { return Err(ty_err(
+                                e.span,
+                                "the result overflows its type"
+                            )) }
+                            Ok(TypedConst { c: Const.Int(self.wrap_int(0 -% v, t), t), ty: t })
+                        }
+                        Float(v, t) => Ok(TypedConst { c: Const.Float(-v, t), ty: t })
+                        _ => Err(ty_err(e.span, "cannot negate this"))
+                    }
+                }
+                Not => {
+                    let r = self.const_expr(inner.deref(), env, exp)?
+                    match r.c {
+                        Int(v, t) => Ok(TypedConst { c: Const.Int(self.wrap_int(!v, t), t), ty: t })
+                        Bool(b) => Ok(TypedConst { c: Const.Bool(!b), ty: r.ty })
+                        _ => Err(ty_err(e.span, "cannot apply `!` to this"))
+                    }
+                }
+                _ => self.eval_const_expr(e, env, exp)
+            }
+            Binary(op, a, b) => {
+                if op == Op.LogAnd || op == Op.LogOr { return self.eval_const_expr(e, env, exp) }
+                let ea: Option(u32) = if op.is_compare() { None } else { exp }
+                let ra = self.const_expr(a.deref(), env, ea)?
+                // Strings and other values: the interpreter runs the operator.
+                match ra.c {
+                    Int(_, _) | Float(_, _) | Bool(_) => {}
+                    _ => return self.eval_const_expr(e, env, exp)
+                }
+                let rb = self.const_expr(b.deref(), env, Some(ra.ty))?
+                let shift = match op {
+                    Shl | Shr => true
+                    _ => false
+                }
+                if ra.ty != rb.ty && !shift {
+                    let m = "`" + op.text() + "` on `" + self.types.show(ra.ty).as_str() +
+                        "` and `" + self.types.show(rb.ty).as_str() + "`"
+                    return Err(ty_err(e.span, m.as_str()))
+                }
+                self.fold_bin(op, ra.c, rb.c, ra.ty, e.span)
+            }
+            Cast(inner, t) => {
+                let to = self.resolve_ty(t, env)?
+                let r = self.const_expr(inner.deref(), env, None)?
+                Ok(TypedConst { c: self.const_cast(r.c, r.ty, to, e.span)?, ty: to })
+            }
+            Call(callee, args) => {
+                let name = match callee.kind {
+                    Name(n) => n.clone()
+                    _ => String.new()
+                }
+                if self.lookup(env.module, name.as_str()).is_none() {
+                    match self.reflect_const(name.as_str(), args, env, exp, e.span)? {
+                        Some(r) => return Ok(r)
+                        None => {}
+                    }
+                }
+                if args.len() != 1 {
+                    return self.eval_const_expr(e, env, exp)
+                }
+                if name == "size_of" || name == "align_of" {
+                    let t = self.expr_ty(args[0], env)?
+                    match self.types.kind(t) {
+                        Type => return Err(ty_err(e.span, "types have no size"))
+                        _ => {}
+                    }
+                    let l = checked_layout(&self.types, t, e.span)?
+                    let v = if name == "size_of" { l.size } else { l.align }
+                    let rt = exp_int.unwrap_or(types.I64)
+                    return Ok(TypedConst { c: Const.Int(v as i128, rt), ty: rt })
+                }
+                self.eval_const_expr(e, env, exp)
+            }
+            Block(b) => {
+                if b.stmts.len() > 0 {
+                    return self.eval_const_expr(e, env, exp)
+                }
+                match b.tail {
+                    Some(t) => self.const_expr(t.deref(), env, exp)
+                    None => self.eval_const_expr(e, env, exp)
+                }
+            }
+            If(_, _, _) => self.eval_const_expr(e, env, exp)
+            _ => self.eval_const_expr(e, env, exp)
+        }
+    }
+
+    pub fn fold_bin(
+        inout self,
+        op: Op,
+        a: Const,
+        b: Const,
+        t: u32,
+        span: Span
+    ) -> Result(TypedConst, Diag) {
+        match a {
+            Int(x, _) => match b {
+                Int(y, _) => return self.fold_int(op, x, y, t, span)
+                _ => {}
+            }
+            Float(x, _) => match b {
+                Float(y, _) => {
+                    let r32 = t == types.F32
+                    let fl = fn(v: f64) -> TypedConst { TypedConst {
+                        c: Const.Float(if r32 { v as f32 as f64 } else { v }, t),
+                        ty: t
+                    } }
+                    return match op {
+                        Add => Ok(fl(x + y))
+                        Sub => Ok(fl(x - y))
+                        Mul => Ok(fl(x * y))
+                        Div => Ok(fl(x / y))
+                        Rem => Ok(fl(x % y))
+                        Eq => Ok(cbool(x == y))
+                        Ne => Ok(cbool(x != y))
+                        Lt => Ok(cbool(x < y))
+                        Le => Ok(cbool(x <= y))
+                        Gt => Ok(cbool(x > y))
+                        Ge => Ok(cbool(x >= y))
+                        _ => Err(ty_err(span, "not a float operator"))
+                    }
+                }
+                _ => {}
+            }
+            Bool(x) => match b {
+                Bool(y) => {
+                    return match op {
+                        LogAnd | And => Ok(cbool(x && y))
+                        LogOr | Or => Ok(cbool(x || y))
+                        Eq => Ok(cbool(x == y))
+                        Ne | Xor => Ok(cbool(x != y))
+                        _ => Err(ty_err(span, "not a bool operator"))
+                    }
+                }
+                _ => {}
+            }
+            _ => {}
+        }
+        Err(ty_err(span, "cannot evaluate this while compiling yet"))
+    }
+
+    fn fold_int(
+        inout self,
+        op: Op,
+        x: i128,
+        y: i128,
+        t: u32,
+        span: Span
+    ) -> Result(TypedConst, Diag) {
+        var signed = true
+        var bits: u32 = 64
+        match self.types.int(t) {
+            Some(i) => {
+                signed = i.signed
+                bits = i.bits
+            }
+            None => {}
+        }
+        if bits == 128 {
+            return fold_128(op, x, y, signed, t, span)
+        }
+        let int = fn(v: i128) -> TypedConst { TypedConst { c: Const.Int(v, t), ty: t } }
+        match op {
+            Add | AddWrap | Sub | SubWrap | Mul | MulWrap => {
+                let v = match op {
+                    Add | AddWrap => x + y
+                    Sub | SubWrap => x - y
+                    _ => x *% y
+                }
+                let checked = match op {
+                    Add | Sub | Mul => true
+                    _ => false
+                }
+                if checked && !self.int_fits(v, t) {
+                    return Err(ty_err(span, "the result overflows its type"))
+                }
+                Ok(int(self.wrap_int(v, t)))
+            }
+            Div | Rem => {
+                if y == 0 {
+                    return Err(ty_err(span, "division by zero"))
+                }
+                // MIN / -1 wraps to MIN and MIN % -1 is 0, as at run time:
+                // the quotient fits in 128 bits, and wraps below.
+                let v = match op {
+                    Div => x / y
+                    _ => x % y
+                }
+                Ok(int(self.wrap_int(v, t)))
+            }
+            And => Ok(int(x & y))
+            Or => Ok(int(x | y))
+            Xor => Ok(int(self.wrap_int(x ^ y, t)))
+            Shl => Ok(int(self.wrap_int(x << ((y as u32) % bits), t)))
+            Shr => {
+                let one: i128 = 1
+                let ux = if signed { x } else { x & ((one << bits) - 1) }
+                Ok(int(ux >> ((y as u32) % bits)))
+            }
+            Eq => Ok(cbool(x == y))
+            Ne => Ok(cbool(x != y))
+            Lt => Ok(cbool(x < y))
+            Le => Ok(cbool(x <= y))
+            Gt => Ok(cbool(x > y))
+            Ge => Ok(cbool(x >= y))
+            _ => Err(ty_err(span, "not an integer operator"))
+        }
+    }
+
+    // A constant converted with `as`; `from` is its type.
+    pub fn const_cast(inout self, c: Const, from: u32, to: u32, span: Span) -> Result(Const, Diag) {
+        let tk = self.types.kind(to).clone()
+        match c {
+            Int(v, _) => match tk {
+                Int(_) => return Ok(Const.Int(self.wrap_int(v, to), to))
+                Float(_) => {
+                    let is_signed = match self.types.int(from) {
+                        Some(i) => i.signed
+                        None => true
+                    }
+                    return Ok(Const.Float(interp.int_to_float(v, is_signed, to), to))
+                }
+                _ => {}
+            }
+            Float(v, _) => match tk {
+                Float(b) => return Ok(Const.Float(if b == 32 { v as f32 as f64 } else { v }, to))
+                Int(i) => return Ok(Const.Int(interp.float_to_int(v, i), to))
+                _ => {}
+            }
+            Bool(b) => match tk {
+                Int(_) => return Ok(Const.Int(if b { 1 } else { 0 }, to))
+                _ => {}
+            }
+            _ => {}
+        }
+        Err(ty_err(span, "this conversion cannot be done while compiling"))
+    }
+}
+
+fn cbool(b: bool) -> TypedConst {
+    TypedConst { c: Const.Bool(b), ty: types.BOOL }
+}
+
+// Arithmetic on 128-bit constants, which are bit patterns in an `i128`:
+// at that width, as the program would do it.
+pub fn fold_128(
+    op: Op,
+    x: i128,
+    y: i128,
+    signed: bool,
+    t: u32,
+    span: Span
+) -> Result(TypedConst, Diag) {
+    let int = fn(v: i128) -> Result(TypedConst, Diag) {
+        Ok(TypedConst { c: Const.Int(v, t), ty: t })
+    }
+    let ux = x as u128
+    let uy = y as u128
+    let n = (y as u32) % 128
+    let top: u128 = 1 << 127
+    match op {
+        Add | Sub | Mul => {
+            // checked: the exact result must fit
+            if signed {
+                let v = match op {
+                    Add => x +% y
+                    Sub => x -% y
+                    _ => x *% y
+                }
+                let over = match op {
+                    Add => (x >= 0) == (y >= 0) && (v >= 0) != (x >= 0)
+                    Sub => (x >= 0) != (y >= 0) && (v >= 0) != (x >= 0)
+                    _ => x != 0 && ((x == -1 && v as u128 == top) || v / x != y)
+                }
+                if over {
+                    return Err(ty_err(span, "the result overflows its type"))
+                }
+                return int(v)
+            }
+            let v = match op {
+                Add => ux +% uy
+                Sub => ux -% uy
+                _ => ux *% uy
+            }
+            let over = match op {
+                Add => v < ux
+                Sub => uy > ux
+                _ => ux != 0 && v / ux != uy
+            }
+            if over {
+                return Err(ty_err(span, "the result overflows its type"))
+            }
+            int(v as i128)
+        }
+        AddWrap => int(x +% y)
+        SubWrap => int(x -% y)
+        MulWrap => int(x *% y)
+        Div | Rem => {
+            if y == 0 {
+                return Err(ty_err(span, "division by zero"))
+            }
+            if signed {
+                // MIN / -1 wraps to MIN and MIN % -1 is 0, as at run time.
+                if x as u128 == top && y == -1 {
+                    return int(if op == Op.Div { x } else { 0 })
+                }
+                return int(if op == Op.Div { x / y } else { x % y })
+            }
+            int((if op == Op.Div { ux / uy } else { ux % uy }) as i128)
+        }
+        And => int(x & y)
+        Or => int(x | y)
+        Xor => int(x ^ y)
+        Shl => int(x << n)
+        Shr => if signed { int(x >> n) } else { int((ux >> n) as i128) }
+        Eq => Ok(cbool(x == y))
+        Ne => Ok(cbool(x != y))
+        Lt => Ok(cbool(if signed { x < y } else { ux < uy }))
+        Le => Ok(cbool(if signed { x <= y } else { ux <= uy }))
+        Gt => Ok(cbool(if signed { x > y } else { ux > uy }))
+        Ge => Ok(cbool(if signed { x >= y } else { ux >= uy }))
+        _ => Err(ty_err(span, "not an integer operator"))
+    }
+}
+
+// ---- helpers ----
+
+fn names_param(params: Vec(ast.Param), n: str) -> bool {
+    param_index(params, n).is_some()
+}
+
+fn param_index(params: Vec(ast.Param), n: str) -> Option(i64) {
+    for i, q in params {
+        if q.name == n {
+            return Some(i)
+        }
+    }
+    None
+}
+
+// Binds slot `i` to `v`, or checks that it already holds `v`.
+fn bind_once(inout binds: Vec(Option(CVal)), i: i64, v: CVal) -> bool {
+    match binds[i] {
+        Some(old) => return old == v
+        None => {}
+    }
+    binds[i] = Some(v)
+    true
+}
+
+// `impl(T: ...) Trait for T`: an impl for every type.
+fn is_blanket(d: ast.ImplDecl) -> bool {
+    match d.self_ty.kind {
+        Path(p, None) => p.len() == 1 && names_param(d.params, p[0].as_str())
+        _ => false
+    }
+}
+
+fn is_zeroed_call(e: ast.Expr) -> bool {
+    match e.kind {
+        Call(f, args) => {
+            if args.len() != 1 {
+                return false
+            }
+            match f.kind {
+                Name(n) => n == "zeroed"
+                _ => false
+            }
+        }
+        _ => false
+    }
+}
+
+// Builtins that name a type: `field_type(T, i)`, `variant_field_type(T, v, j)`.
+pub fn is_reflect_ty(n: str) -> bool {
+    n == "field_type" || n == "variant_field_type"
+}
+
+fn linear_attr(item: ast.Item) -> Result(bool, Diag) {
+    var found = false
+    for a in item.attrs {
+        if a.name != "linear" { continue }
+        if found { return Err(ty_err(a.span, "duplicate `#[linear]` attribute")) }
+        if a.parenthesized {
+            return Err(ty_err(a.span, "`#[linear]` must be written without arguments"))
+        }
+        match item.kind {
+            Struct(_) | Enum(_) => found = true
+            _ => return Err(ty_err(
+                a.span, "`#[linear]` is only allowed on structs and enums"
+            ))
+        }
+    }
+    Ok(found)
+}
+
+// Also used by the editor to locate the generated declaration in source.
+pub fn reversible_attr(item: ast.Item, free: bool) -> Result(Option((String, Span)), Diag) {
+    var found: Option((String, Span)) = None
+    for a in item.attrs {
+        if a.name != "reversible" { continue }
+        if found.is_some() {
+            return Err(ty_err(a.span, "duplicate `#[reversible]` attribute"))
+        }
+        if a.args.len() != 1 {
+            return Err(ty_err(a.span, "`#[reversible]` needs exactly one inverse name"))
+        }
+        if !free {
+            return Err(ty_err(a.span, "`#[reversible]` is only allowed on free functions"))
+        }
+        let ast.ItemKind.Fn(f) = item.kind else {
+            return Err(ty_err(a.span, "`#[reversible]` is only allowed on free functions"))
+        }
+        match f.kind {
+            Extern => return Err(ty_err(a.span, "an `extern` function cannot be reversible"))
+            Export => return Err(ty_err(a.span, "an `export` function cannot be reversible"))
+            Normal => {}
+        }
+        if f.is_unsafe {
+            return Err(ty_err(a.span, "an `unsafe fn` cannot be reversible"))
+        }
+        if f.body.is_none() {
+            return Err(ty_err(a.span, "a reversible function needs a body"))
+        }
+        var mutable = false
+        var cargo = false
+        for p in f.params {
+            match p.mode {
+                Comptime => return Err(ty_err(p.span, "a generic function cannot be reversible"))
+                Sink => {
+                    if cargo {
+                        return Err(ty_err(
+                            p.span,
+                            "a reversible function allows only one `sink` parameter"
+                        ))
+                    }
+                    cargo = true
+                }
+                Inout => mutable = true
+                Let => {}
+            }
+        }
+        if !mutable {
+            return Err(ty_err(a.span, "a reversible function needs an `inout` parameter"))
+        }
+        found = Some((a.args[0].clone(), a.arg_spans[0]))
+    }
+    Ok(found)
+}
+
+fn literal_check_attr(item: ast.Item) -> Result(Option((String, String)), Diag) {
+    for a in item.attrs {
+        if a.name == "literal_check" {
+            if a.args.len() != 2 {
+                return Err(ty_err(
+                    a.span,
+                    "`literal_check` takes a parameter and a checking function: `#[literal_check(pattern, check)]`"
+                ))
+            }
+            return Ok(Some((a.args[0].clone(), a.args[1].clone())))
+        }
+    }
+    Ok(None)
+}
+
+// `#[test]` marks a free function that takes nothing and returns nothing,
+// which `jihoo test` runs.
+fn test_attr(item: ast.Item, free: bool) -> Result((), Diag) {
+    for a in item.attrs {
+        if a.name != "test" { continue }
+        if a.args.len() > 0 { return Err(ty_err(a.span, "`#[test]` takes no arguments")) }
+        let Fn(f) = item.kind else {
+            return Err(ty_err(a.span, "`#[test]` marks a function"))
+        }
+        if !free { return Err(ty_err(a.span, "a `#[test]` function must be a free function")) }
+        let normal = match f.kind { Normal => true, _ => false }
+        if !normal || f.is_unsafe {
+            return Err(ty_err(
+                a.span,
+                "a `#[test]` function cannot be `extern`, `export` or `unsafe`"
+            ))
+        }
+        if f.params.len() > 0 || f.ret.is_some() {
+            return Err(ty_err(
+                f.name_span,
+                "a `#[test]` function takes no parameters and returns nothing"
+            ))
+        }
+    }
+    Ok(())
+}
+
+// `#[panic_handler]` marks the free function that panics and failed checks
+// call with their message, in place of writing it to standard error.
+fn panic_handler_attr(item: ast.Item, free: bool) -> Result(bool, Diag) {
+    for a in item.attrs {
+        if a.name != "panic_handler" { continue }
+        if a.args.len() > 0 {
+            return Err(ty_err(a.span, "`#[panic_handler]` takes no arguments"))
+        }
+        let Fn(f) = item.kind else {
+            return Err(ty_err(a.span, "`#[panic_handler]` marks a function"))
+        }
+        if !free {
+            return Err(ty_err(a.span, "a `#[panic_handler]` function must be a free function"))
+        }
+        let normal = match f.kind { Normal => true, _ => false }
+        if !normal || f.is_unsafe {
+            return Err(ty_err(
+                a.span,
+                "a `#[panic_handler]` function cannot be `extern`, `export` or `unsafe`"
+            ))
+        }
+        if f.params.len() != 1 || f.params[0].mode != ast.Mode.Let {
+            return Err(ty_err(
+                f.name_span,
+                "a `#[panic_handler]` function is `fn(msg: str) -> never`"
+            ))
+        }
+        return Ok(true)
+    }
+    Ok(false)
+}
+
+// `#[no_alloc]` (0) and `#[no_panic]` (1) on a function.
+fn effect_attrs(item: ast.Item) -> Vec(i64) {
+    var out = Vec(i64).new()
+    for a in item.attrs {
+        if a.name == "no_alloc" { out.push(0) }
+        if a.name == "no_panic" { out.push(1) }
+    }
+    out
+}
+
+fn has_attr(item: ast.Item, name: str) -> bool {
+    for a in item.attrs {
+        if a.name == name {
+            return true
+        }
+    }
+    false
+}
+
+fn derives(item: ast.Item) -> Vec(String) {
+    var out = Vec(String).new()
+    for a in item.attrs {
+        if a.name == "derive" {
+            for x in a.args {
+                out.push(x.clone())
+            }
+        }
+    }
+    out
+}
+
+pub fn join_path(p: Vec(String)) -> String {
+    var s = String.new()
+    for i, x in p {
+        if i > 0 {
+            s.push('.')
+        }
+        s.push_str(x.as_str())
+    }
+    s
+}
+
+// A name usable in a symbol: other characters become `_`, one per
+// character.
+pub fn sanitize(s: str) -> String {
+    var out = String.new()
+    var i = 0
+    while i < s.len {
+        let c = s[i]
+        if is_alpha(c) || is_digit(c) || c == '_' || c == '.' {
+            out.push(c)
+            i += 1
+        } else {
+            out.push('_')
+            let n = diag.utf8_at(s, i)
+            i += if n > 0 { n } else { 0 - n }
+        }
+    }
+    out
+}
+
+// `a.b.c` as a path, if the expression is one.
+pub fn expr_path(e: ast.Expr) -> Option(Vec(String)) {
+    match e.kind {
+        Name(n) => {
+            var v = Vec(String).new()
+            v.push(n.clone())
+            Some(v)
+        }
+        Field(b, n) => {
+            var p = match expr_path(b.deref()) {
+                Some(p) => p
+                None => return None
+            }
+            p.push(n.clone())
+            Some(p)
+        }
+        _ => None
+    }
+}
+
+// An expression read as a type pattern (in impl heads).
+pub fn expr_as_ty(e: ast.Expr) -> Option(ast.Ty) {
+    let kind = match e.kind {
+        Type(t) => return Some(t.clone())
+        Name(_) | Field(_, _) => ast.TyKind.Path(expr_path(e)?, None)
+        Call(c, args) => ast.TyKind.Path(expr_path(c.deref())?, Some(args.clone()))
+        Unary(op, i) => match op {
+            Deref => ast.TyKind.Ptr(Box.new(expr_as_ty(i.deref())?))
+            _ => return None
+        }
+        ArrayRepeat(el, n) => ast.TyKind.Array(Box.new(expr_as_ty(el.deref())?), n.clone())
+        Array(items) => {
+            if items.len() != 1 {
+                return None
+            }
+            ast.TyKind.Slice(Box.new(expr_as_ty(items[0])?))
+        }
+        Tuple(items) => {
+            var ts = Vec(ast.Ty).new()
+            for i in items {
+                ts.push(expr_as_ty(i)?)
+            }
+            ast.TyKind.Tuple(ts)
+        }
+        Unit => ast.TyKind.Tuple(Vec(ast.Ty).new())
+        _ => return None
+    }
+    Some(ast.Ty { kind: kind, span: e.span })
+}
+
+pub fn compile(
+    a: load.Ast,
+    tgt: target.Target,
+    checked: bool,
+    library: bool,
+    codegen: target.Codegen,
+    profile: bool,
+    workers: i64,
+    inout reports: Vec(interp.Report)
+) -> Result(mir.Program, Diag) {
+    var s = Sema.new(a, tgt, checked, workers)
+    s.profile_comptime = profile
+    let result = compile_inner(&s, a, tgt, checked, library, codegen)
+    reports = mem.replace(&s.evaluations, Vec(interp.Report).new())
+    result
+}
+
+// The members of `x.name` and `x.name(...)` the program uses, each with
+// the declaration it resolved to (in every generic instance), as far as
+// the program could be lowered: for editors.
+pub fn member_uses(a: load.Ast, tgt: target.Target, workers: i64) -> Vec((Span, Span)) {
+    var s = Sema.new(a, tgt, true, workers)
+    s.record_uses = true
+    let _ = compile_inner(&s, a, tgt, true, true, target.Codegen.default())
+    mem.replace(&s.uses, Vec((Span, Span)).new())
+}
+
+// The functions lowered from the program, and their types, as far as it
+// could be lowered (a function with an error has no body): for editors.
+pub fn lowered(a: load.Ast, tgt: target.Target, workers: i64) -> (Vec(mir.Function), Types) {
+    let Sema { out, types, .. } = lower_for_editor(a, tgt, workers, None)
+    (out, types)
+}
+
+// Retain the semantic tables so an editor can resolve methods on the
+// types inferred by the same lowering pass.
+pub fn lower_for_editor(
+    a: load.Ast,
+    tgt: target.Target,
+    workers: i64,
+    receiver: Option(Span)
+) -> Sema {
+    var s = Sema.new(a, tgt, true, workers)
+    s.editor_receiver = receiver
+    match compile_inner(&s, a, tgt, true, true, target.Codegen.default()) {
+        // The program took them.
+        Ok(p) => match p {
+            mir.Program { fns, types, .. } => {
+                s.out = fns
+                s.types = types
+            }
+        }
+        Err(_) => {}
+    }
+    s
+}
+
+fn compile_inner(
+    inout s: Sema,
+    a: load.Ast,
+    tgt: target.Target,
+    checked: bool,
+    library: bool,
+    codegen: target.Codegen
+) -> Result(mir.Program, Diag) {
+    s.collect()?
+    let root = a.root
+    var entry: Option(u32) = None
+    match s.lookup(root, a.entry.as_str()) {
+        Some(Fn(f)) => {
+            if !library && s.fns[f as i64].module == root {
+                entry = Some(s.instance(f, Vec(CVal).new(), no_span())?)
+            }
+        }
+        _ => {}
+    }
+    s.panic_handler = s.find_panic_handler()?
+    // Exported functions are compiled whether or not anything calls them,
+    // and so is every function of the program that is not generic, so that
+    // it is checked.
+    for fid in 0..s.fns.len() {
+        let decl = at(s.fns[fid].decl)
+        var generic = false
+        for p in decl.params {
+            if p.mode == ast.Mode.Comptime {
+                generic = true
+            }
+        }
+        match s.fns[fid].owner {
+            Free => {}
+            Impl(i) => {
+                if at(s.impls[i as i64].decl).params.len() > 0 {
+                    generic = true
+                }
+            }
+            Trait(_) => generic = true
+        }
+        let user = !s.module_name(s.fns[fid].module).starts_with("std.")
+        let exported = match decl.kind {
+            Export => true
+            _ => false
+        }
+        // Without floating-point registers, std.rt's conversions between
+        // floats and 128-bit integers (LLVM's `__float*` and `__fix*`) and
+        // its float math (`fmod`, `floor`, ...) have nothing to work on.
+        if exported && codegen.general_regs_only && !user &&
+            s.module_name(s.fns[fid].module) == "std.rt" &&
+            (decl.name.as_str().starts_with("__float") || decl.name.as_str().starts_with("__fix") ||
+            !decl.name.as_str().starts_with("__")) {
+                continue
+            }
+        if exported || (user && !generic) {
+            s.instance(fid as u32, Vec(CVal).new(), no_span())?
+        }
+    }
+    s.run()?
+    if s.types.has_linear_decls {
+        s.check_linear_declarations()?
+    }
+    // Destructors of every type that has one, until no new types appear.
+    var drop_impls = Map(u32, u32).new()
+    match s.lang.drop {
+        Some(dr) => {
+            loop {
+                var new = false
+                for i in 0..s.types.adts.len() {
+                    if !s.types.adts[i].has_drop {
+                        continue
+                    }
+                    let t = s.types.intern(TyKind.Adt(i as u32))
+                    if drop_impls.contains(t) {
+                        continue
+                    }
+                    let Some(hit) = s.find_impl(dr, t)? else { continue }
+                    let fid = match s.impls[hit.imp as i64].fns.get("drop") {
+                        Some(f) => f
+                        None => return Err(ty_err(
+                            s.impls[hit.imp as i64].span,
+                            "a `Drop` impl needs `fn drop(inout self)`"
+                        ))
+                    }
+                    let id = s.instance(fid, hit.args, no_span())?
+                    drop_impls.insert(t, id)
+                    new = true
+                }
+                s.run()?
+                if !new {
+                    break
+                }
+            }
+        }
+        None => {}
+    }
+    s.check_linear_instances()?
+    if s.errors.len() == 0 {
+        s.check_world_trusted_calls(drop_impls, None)?
+    }
+    // Literal checks run last, so that the functions they need, and only
+    // those, are the ones made from here on; the program leaves them out.
+    let lowered = s.out.len()
+    for c in mem.replace(&s.pending_checks, Vec(PendingCheck).new()) {
+        match s.literal_check(c.fid, c.cargs, c.check.as_str(), c.lit.clone(), c.span) {
+            Ok(_) => {}
+            Err(d) => s.errors.push(d)
+        }
+    }
+    s.out.truncate(lowered)
+    s.check_fns = Map(u32, ConstFns).new()
+    if codegen.general_regs_only {
+        s.reject_floats()
+    }
+    if s.errors.len() > 0 {
+        return Err(Diag.several(mem.replace(&s.errors, Vec(Diag).new())))
+    }
+    if entry.is_none() && !library {
+        return Err(ty_err(
+            Span.new(a.modules[root as i64].ast.file, 0, 0),
+            "the program has no `main` function"
+        ))
+    }
+    var statics = Vec(mir.StaticDef).new()
+    for i, st in s.statics {
+        match st.done {
+            Some(d) => {
+                var sym = s.module_name(st.module) + "." + at(st.decl).name.as_str() + ".static"
+                i.show(&sym)
+                statics.push(mir.StaticDef { symbol: sym, ty: d.ty, value: d.c.clone() })
+            }
+            None => statics.push(mir.StaticDef {
+                symbol: String.new(),
+                ty: types.UNIT,
+                value: Const.Zst(types.UNIT)
+            })
+        }
+    }
+    // The instances of the functions marked `#[no_alloc]` or `#[no_panic]`.
+    var effects = Vec((u32, i64)).new()
+    for i, info in s.inst_info {
+        match info {
+            Some(x) => {
+                for e in s.effect_decls {
+                    if e.0 == x.decl { effects.push((i as u32, e.1)) }
+                }
+            }
+            None => {}
+        }
+    }
+    Ok(mir.Program {
+        fns: mem.replace(&s.out, Vec(mir.Function).new())
+        types: mem.replace(&s.types, Types.new())
+        entry: entry
+        panic_handler: s.panic_handler
+        profile: s.profile
+        checked: checked
+        statics: statics
+        drop_impls: drop_impls
+        target: tgt
+        codegen: codegen
+        effects: effects
+    })
+}
+
+// What a pointer into the syntax tree points to. Sema's tables point into
+// the tree, which outlives sema and never changes (in Rust, `&'a` borrows);
+// as raw pointers they do not hold `self` borrowed while sema changes.
+pub fn at(comptime T: type, p: *T) -> ref T {
+    unsafe { *p }
+}

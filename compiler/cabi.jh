@@ -1,0 +1,310 @@
+// C calling conventions for the types jihoo can represent.
+// SysV AMD64: classify eightbytes and roll back aggregate registers as a
+// unit. AAPCS64: preserve HFA groups and the alignment of integer groups.
+// Win64 (UEFI on x86_64): aggregates of 1, 2, 4 or 8 bytes in one integer,
+// others by reference. Keep LLVM coercions separate from the language's
+// memory layout.
+
+import types
+import target
+import fmt
+
+pub struct Part {
+    pub ty: String
+    pub offset: u64
+    pub size: u64
+}
+
+impl Clone for Part {
+    fn clone(self) -> Part { Part { ty: self.ty.clone(), offset: self.offset, size: self.size } }
+}
+
+pub enum Mode {
+    Ignore
+    Scalar
+    Direct(Vec(Part))
+    // For arguments: SysV and wasm32 use byval, AAPCS64 and Win64 a caller-made copy.
+    Indirect
+}
+
+impl Clone for Mode {
+    fn clone(self) -> Mode {
+        match self {
+            Ignore => Mode.Ignore
+            Scalar => Mode.Scalar
+            Direct(ps) => Mode.Direct(ps.clone())
+            Indirect => Mode.Indirect
+        }
+    }
+}
+
+// The convention of a machine and profile. UEFI on aarch64 uses AAPCS64.
+pub enum Abi {
+    SysV
+    Aapcs64
+    Win64
+    Wasm32
+}
+
+pub fn abi(t: target.Target, p: target.Profile) -> Abi {
+    match t {
+        Aarch64 => Abi.Aapcs64
+        Wasm32 => Abi.Wasm32
+        X86_64 => match p {
+            Uefi => Abi.Win64
+            _ => Abi.SysV
+        }
+    }
+}
+
+pub struct Plan {
+    pub ret: Mode
+    pub args: Vec(Mode)
+}
+
+struct Regs { gp: u32, fp: u32 }
+struct Eight { integer: bool, double: bool, floats: u32 }
+
+fn part(ty: str, offset: u64, size: u64) -> Part {
+    Part { ty: String.from(ty), offset: offset, size: size }
+}
+
+fn one(ty: str, size: u64) -> Mode {
+    var ps = Vec(Part).new()
+    ps.push(part(ty, 0, size))
+    Mode.Direct(ps)
+}
+
+pub fn indirect(m: Mode) -> bool { match m { Indirect => true, _ => false } }
+
+pub fn plan(
+    inout ts: types.Types,
+    abi: Abi,
+    sig: types.Sig,
+    actual: Vec(u32)
+) -> Plan {
+    var regs = Regs { gp: 0, fp: 0 }
+    let ret = classify(&ts, abi, sig.ret, true, &regs)
+    if indirect(ret) { match abi { SysV => regs.gp = 1, _ => {} } }
+    var args = Vec(Mode).new()
+    for t in actual { args.push(classify(&ts, abi, t, false, &regs)) }
+    Plan { ret: ret, args: args }
+}
+
+fn classify(
+    inout ts: types.Types,
+    abi: Abi,
+    t: u32,
+    result: bool,
+    inout regs: Regs
+) -> Mode {
+    let l = ts.layout(t)
+    if l.size == 0 { return Mode.Ignore }
+    let wide = match ts.kind(t) { Int(i) => i.bits == 128, _ => false }
+    if ts.is_scalar(t) && !wide {
+        if !result {
+            match ts.kind(t) {
+                Float(_) => if regs.fp < 8 { regs.fp += 1 }
+                _ => if regs.gp < 6 { regs.gp += 1 }
+            }
+        }
+        return Mode.Scalar
+    }
+    match abi {
+        Wasm32 => {
+            if wide { return Mode.Scalar }
+            wasm_aggregate(&ts, t, l.size)
+        }
+        // `i128` goes by reference and returns in XMM0, as clang's
+        // `__int128` and LLVM's 128-bit helpers (`__divti3`) do.
+        Win64 => {
+            if wide { return if result { one("<2 x i64>", 16) } else { Mode.Indirect } }
+            if l.size == 1 || l.size == 2 || l.size == 4 || l.size == 8 {
+                return one(("i" + fmt.n((l.size * 8) as i128)).as_str(), l.size)
+            }
+            Mode.Indirect
+        }
+        Aapcs64 => {
+            if wide { return Mode.Scalar }
+            let (bits, n) = hfa(ts, t)
+            if bits > 0 && n > 0 && n <= 4 {
+                let base = if bits == 32 { "float" } else { "double" }
+                return one(("[" + fmt.n(n as i128) + " x " + base +
+                    "]").as_str(), n as u64 * (bits / 8) as u64)
+            }
+            if l.size > 16 { return Mode.Indirect }
+            if result && l.size <= 8 {
+                return one(("i" + fmt.n((l.size * 8) as i128)).as_str(), l.size)
+            }
+            if l.align == 16 { return one("i128", 16) }
+            if l.size <= 8 { return one("i64", 8) }
+            one("[2 x i64]", 16)
+        }
+        SysV => {
+            if l.size > 16 { return Mode.Indirect }
+            var slots = Vec(Eight).new()
+            slots.push(Eight { integer: false, double: false, floats: 0 })
+            slots.push(Eight { integer: false, double: false, floats: 0 })
+            eightbytes(&ts, t, 0, &slots)
+            var gp: u32 = 0
+            var fp: u32 = 0
+            var ps = Vec(Part).new()
+            for i in 0..2 {
+                let off = i as u64 * 8
+                if off >= l.size { break }
+                let e = slots[i]
+                let size = if l.size - off < 8 { l.size - off } else { 8 }
+                if e.integer {
+                    gp += 1
+                    ps.push(part(("i" + fmt.n((size * 8) as i128)).as_str(), off, size))
+                } else if e.double {
+                    fp += 1
+                    ps.push(part("double", off, 8))
+                } else if e.floats == 3 {
+                    fp += 1
+                    ps.push(part("<2 x float>", off, 8))
+                } else if e.floats != 0 {
+                    fp += 1
+                    ps.push(part("float", off, 4))
+                }
+            }
+            if !result {
+                if regs.gp + gp > 6 || regs.fp + fp > 8 {
+                    // LLVM keeps a scalar i128 together when it cannot be
+                    // expanded into two registers; it also preserves the
+                    // required 16-byte stack alignment.
+                    if wide { return one("i128", 16) }
+                    return Mode.Indirect
+                }
+                regs.gp += gp
+                regs.fp += fp
+            }
+            Mode.Direct(ps)
+        }
+    }
+}
+
+// The wasm32 C ABI unwraps a struct containing one scalar, including
+// nested structs and one-element arrays. The scalar must occupy the whole
+// object. Other fields of size zero can still introduce alignment padding.
+// A wrapped narrow integer has no signext or zeroext attribute.
+fn wasm_aggregate(inout ts: types.Types, t: u32, size: u64) -> Mode {
+    match ts.kind(t).clone() {
+        Bool => one("i1", size)
+        Int(i) => one(("i" + fmt.n(i.bits as i128)).as_str(), size)
+        Float(bits) => one(if bits == 32 { "float" } else { "double" }, size)
+        Ptr(_) | FnPtr(_) => one("ptr", size)
+        Array(e, 1) => wasm_aggregate(&ts, e, size)
+        Adt(_) => {
+            for f in ts.field_tys(t) {
+                if ts.layout(f).size == size { return wasm_aggregate(&ts, f, size) }
+            }
+            Mode.Indirect
+        }
+        _ => Mode.Indirect
+    }
+}
+
+fn eightbytes(inout ts: types.Types, t: u32, offset: u64, inout slots: Vec(Eight)) {
+    let k = ts.kind(t).clone()
+    match k {
+        Float(bits) => {
+            let i = (offset / 8) as i64
+            if bits == 64 { slots[i].double = true }
+            else { slots[i].floats |= 1 << ((offset % 8) / 4) as u32 }
+        }
+        Array(e, n) => {
+            let size = ts.layout(e).size
+            if size == 0 { return }
+            for i in 0..n { eightbytes(&ts, e, offset + i * size, &slots) }
+        }
+        Adt(_) => {
+            let fs = ts.field_tys(t)
+            let offs = ts.field_offsets(t)
+            for i, f in fs { eightbytes(&ts, f, offset + offs[i], &slots) }
+        }
+        _ => {
+            let size = ts.layout(t).size
+            if size > 0 {
+                slots[(offset / 8) as i64].integer = true
+                slots[((offset + size - 1) / 8) as i64].integer = true
+            }
+        }
+    }
+}
+
+// Flatten nested structs and arrays, including arrays of nested structs.
+pub fn hfa(ts: types.Types, t: u32) -> (u32, u32) {
+    match ts.kind(t) {
+        Float(b) => (b, 1)
+        Array(e, n) => {
+            if n == 0 { return (0, 0) }
+            let (b, count) = hfa(ts, e)
+            if n > 4 || count > 4 { return (0, 0) }
+            (b, count * n as u32)
+        }
+        Adt(_) => {
+            var bits: u32 = 0
+            var n: u32 = 0
+            for f in ts.field_tys(t) {
+                let (b, count) = hfa(ts, f)
+                if b == 0 || bits != 0 && bits != b { return (0, 0) }
+                bits = b
+                n += count
+                if n > 4 { return (0, 0) }
+            }
+            (bits, n)
+        }
+        _ => (0, 0)
+    }
+}
+
+fn test_struct(inout ts: types.Types, fields: [u32]) -> u32 {
+    let t = ts.new_adt("Test".to_string(), 0)
+    let i = ts.adt_index(t).unwrap()
+    var fs = Vec(types.FieldDef).new()
+    for ty in fields {
+        fs.push(types.FieldDef { name: String.new(), ty, public: true })
+    }
+    ts.adts[i as i64].body = types.AdtBody.Struct(fs)
+    t
+}
+
+#[test]
+fn wasm32_calling_convention() {
+    var ts = types.Types.with_ptr_size(4)
+    let abi = abi(target.Target.Wasm32, target.Profile.Wasi)
+    let empty = test_struct(&ts, [])
+    let pair = test_struct(&ts, [types.U8, types.U8])
+    let aligned = ts.intern(types.TyKind.Array(types.I32, 0))
+    let padded = test_struct(&ts, [aligned, types.U8])
+    let array_pair = ts.intern(types.TyKind.Array(types.F32, 2))
+    let floats = test_struct(&ts, [array_pair])
+    let aggregate_result = types.Sig {
+        c_abi: true, variadic: false, params: Vec(u32).new(), ret: pair
+    }
+    assert(indirect(plan(&ts, abi, aggregate_result, aggregate_result.params).ret), "struct result")
+    let callback = ts.intern(types.TyKind.FnPtr(aggregate_result))
+    for (ty, name) in [
+        (types.BOOL, "i1"), (types.U8, "i8"), (types.I16, "i16"), (types.I128, "i128"),
+        (types.F32, "float"), (types.F64, "double"), (types.BYTES, "ptr"), (callback, "ptr")
+    ] {
+        let inner = test_struct(&ts, [ty])
+        let array = ts.intern(types.TyKind.Array(inner, 1))
+        let wrapper = test_struct(&ts, [empty, array])
+        let sig = types.Sig {
+            c_abi: true, variadic: false,
+            params: [ty, wrapper, pair, padded, floats, empty].to_vec(),
+            ret: wrapper
+        }
+        let p = plan(&ts, abi, sig, sig.params)
+        let Direct(result) = p.ret else { panic("wrapped result") }
+        let Scalar = p.args[0] else { panic("plain scalar") }
+        let Direct(arg) = p.args[1] else { panic("wrapped argument") }
+        let Ignore = p.args[5] else { panic("empty struct") }
+        assert(result.len() == 1 && result[0].ty == name, "result coercion")
+        assert(arg.len() == 1 && arg[0].ty == name, "argument coercion")
+        assert(arg[0].offset == 0 && arg[0].size == ts.layout(ty).size, "scalar layout")
+        for i in 2..5 { assert(indirect(p.args[i]), "argument by value in memory") }
+    }
+}

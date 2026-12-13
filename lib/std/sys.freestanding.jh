@@ -1,0 +1,397 @@
+// The operating system, through Linux system calls (no libc).
+
+import std.sysno
+import std.futex
+// 128-bit division and float conversions, which LLVM calls
+import std.rt
+
+pub fn write_fd(fd: i32, s: str) -> i64 {
+    var done = 0
+    while done < s.len {
+        let n = unsafe { syscall(sysno.WRITE, fd as i64, s.ptr + done, s.len - done) }
+        if n <= 0 {
+            if n == 0 - EPIPE && (fd == 1 || fd == 2) { die_of_sigpipe() }
+            return -1
+        }
+        done += n
+    }
+    done
+}
+
+// SIGPIPE is ignored from the start (`_start` ignores it), so that writing
+// to a pipe nobody reads fails with EPIPE; standard output and standard
+// error then end the program as the signal would have, so that
+// `program | head` stops it quietly.
+pub const SIGPIPE: i32 = 13
+pub const EPIPE: i64 = 32
+
+pub fn die_of_sigpipe() -> never {
+    unsafe {
+        reset_sigpipe()
+        syscall(sysno.KILL, syscall(sysno.GETPID), SIGPIPE as i64)
+        syscall(sysno.EXIT_GROUP, 128 + SIGPIPE as i64)
+    }
+    loop {}
+}
+
+// What a started program begins with: the default SIGPIPE, since an
+// ignored signal stays ignored across `execve`.
+pub unsafe fn reset_sigpipe() {
+    // rt_sigaction(SIGPIPE, { SIG_DFL }, null, sizeof(sigset_t))
+    var act = [0 as i64; 4]
+    syscall(sysno.RT_SIGACTION, SIGPIPE as i64, &act[0], 0, 8)
+}
+
+pub fn write_err(s: str) {
+    write_fd(2, s)
+}
+
+pub unsafe fn read_fd(fd: i32, buf: *u8, n: i64) -> i64 {
+    syscall(sysno.READ, fd as i64, buf, n)
+}
+
+fn c_path(path: str) -> Vec(u8) {
+    var v = Vec(u8).with_capacity(path.len + 1)
+    for b in path {
+        v.push(b)
+    }
+    v.push(0)
+    v
+}
+
+// AT_FDCWD
+const CWD: i64 = -100
+
+pub fn open_read(path: str) -> i32 {
+    let p = c_path(path)
+    unsafe { syscall(sysno.OPENAT, CWD, p.ptr, 0, 0) as i32 }
+}
+
+pub fn open_write(path: str) -> i32 {
+    let p = c_path(path)
+    unsafe { syscall(sysno.OPENAT, CWD, p.ptr, 0x241, 0o644) as i32 }
+}
+
+pub fn close(fd: i32) {
+    unsafe { syscall(sysno.CLOSE, fd as i64) }
+}
+
+pub fn exit(code: i32) -> never {
+    unsafe { syscall(sysno.EXIT_GROUP, code as i64) }
+    trap()
+}
+
+pub fn abort() -> never {
+    exit(134)
+}
+
+// ---- memory ----
+//
+// Small allocations have 16, 32, ... 2048 usable bytes, carved out of
+// 1 MiB chunks. A 16-byte header keeps each payload aligned and records
+// -1 - class for a small block or the mapped length for a large one.
+
+const CHUNK: i64 = 1048576
+const HEADER: i64 = 16
+const CLASSES: i64 = 8
+const SMALL: i64 = 16 << (CLASSES - 1)
+
+static FREE: [*u8; CLASSES] = zeroed([*u8; CLASSES])
+static CUR: *u8 = null
+static END: *u8 = null
+// Threads take turns: 0 free, 1 held, 2 held and others may be waiting.
+static LOCK: u32 = 0
+
+unsafe fn lock() {
+    let s = &LOCK as *u32
+    if !atomic_cas(s, 0, 1) {
+        while atomic_swap(s, 2) != 0 {
+            futex.wait(s, 2)
+        }
+    }
+}
+
+unsafe fn unlock() {
+    let s = &LOCK as *u32
+    if atomic_swap(s, 0) == 2 {
+        futex.wake(s, 1)
+    }
+}
+
+fn out_of_memory() -> never {
+    write_err("out of memory\n")
+    abort()
+}
+
+fn mapped_size(n: i64) -> i64 {
+    // The header and rounding must fit even in a release build.
+    if n < 0 || n > 9223372036854775807 - HEADER - 4095 { out_of_memory() }
+    (n + HEADER + 4095) & -4096
+}
+
+unsafe fn map(n: i64) -> *u8 {
+    // PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS
+    let p = syscall(sysno.MMAP, 0, n, 3, 0x22, -1, 0)
+    if p < 0 && p > -4096 { out_of_memory() }
+    p as *u8
+}
+
+fn class_of(n: i64) -> i64 {
+    var c = 0
+    var size = 16
+    while size < n {
+        size *= 2
+        c += 1
+    }
+    c
+}
+
+// A bounded set of free lists spreads repeated allocations over several
+// locks. Any thread can use any list. A busy or full cache falls back to
+// the shared pool, so no thread waits while holding a cache lock.
+struct BlockCache {
+    lock: u32
+    count: [u8; CLASSES]
+    free: [*u8; CLASSES]
+}
+
+const CACHE_COUNT: i64 = 32
+static CACHES: [BlockCache; CACHE_COUNT] = zeroed([BlockCache; CACHE_COUNT])
+
+unsafe fn block_cache() -> *BlockCache {
+    // The usual thread stack is 8 MiB. Its address is only a hint and
+    // collisions are safe, including with a custom stack or deep recursion.
+    var marker = 0
+    let i = ((&marker as i64) >> 23) & (CACHE_COUNT - 1)
+    &CACHES[i]
+}
+
+unsafe fn cached_block(c: i64) -> *u8 {
+    let b = block_cache()
+    if !atomic_cas(&b[0].lock, 0, 1) { return null }
+    let p = b[0].free[c]
+    if p != null {
+        b[0].free[c] = *(p as **u8)
+        b[0].count[c] -= 1
+    }
+    atomic_store(&b[0].lock, 0)
+    p
+}
+
+unsafe fn cache_block(c: i64, p: *u8) -> bool {
+    let b = block_cache()
+    if !atomic_cas(&b[0].lock, 0, 1) { return false }
+    let keep = b[0].count[c] < 32
+    if keep {
+        *(p as **u8) = b[0].free[c]
+        b[0].free[c] = p
+        b[0].count[c] += 1
+    }
+    atomic_store(&b[0].lock, 0)
+    keep
+}
+
+unsafe fn alloc_locked(c: i64) -> *u8 {
+    let f = FREE[c]
+    if f != null {
+        FREE[c] = *(f as **u8)
+        return f
+    }
+    let size = (16 << c) + HEADER
+    if CUR == null || CUR + size > END {
+        CUR = map(CHUNK)
+        END = CUR + CHUNK
+    }
+    let b = CUR
+    CUR = b + size
+    *(b as *i64) = -1 - c
+    b + HEADER
+}
+
+pub unsafe fn alloc_bytes(n: i64) -> *u8 {
+    if n > SMALL || n < 0 {
+        let total = mapped_size(n)
+        let p = map(total)
+        *(p as *i64) = total
+        return p + HEADER
+    }
+    let c = class_of(n)
+    let cached = cached_block(c)
+    if cached != null { return cached }
+    lock()
+    let p = alloc_locked(c)
+    unlock()
+    p
+}
+
+pub unsafe fn free_bytes(p: *u8) {
+    if p == null { return }
+    let tag = *((p - HEADER) as *i64)
+    if tag >= 0 {
+        syscall(sysno.MUNMAP, p - HEADER, tag)
+        return
+    }
+    let c = -1 - tag
+    if cache_block(c, p) { return }
+    lock()
+    *(p as **u8) = FREE[c]
+    FREE[c] = p
+    unlock()
+}
+
+pub unsafe fn realloc_bytes(p: *u8, n: i64) -> *u8 {
+    if p == null { return alloc_bytes(n) }
+    let tag = *((p - HEADER) as *i64)
+    let old = if tag >= 0 { tag - HEADER } else { 16 << (-1 - tag) }
+    if n >= 0 && n <= old { return p }
+    if tag >= 0 {
+        // MREMAP_MAYMOVE lets Linux relocate the mapping without copying
+        // its contents. A failed remap leaves the original block intact.
+        let size = mapped_size(n)
+        let moved = syscall(sysno.MREMAP, p - HEADER, tag, size, 1)
+        if moved >= 0 || moved <= -4096 {
+            let base = moved as *u8
+            *(base as *i64) = size
+            return base + HEADER
+        }
+    }
+    let q = alloc_bytes(n)
+    mem_copy(q, p, old)
+    free_bytes(p)
+    q
+}
+
+// A file descriptor to wait on, and what happened to it.
+pub struct PollFd {
+    pub fd: i32
+    pub events: i16
+    pub revents: i16
+}
+
+pub fn is_executable(path: str) -> bool {
+    let p = c_path(path)
+    // faccessat(AT_FDCWD, path, X_OK, 0)
+    unsafe { syscall(sysno.FACCESSAT, CWD, p.ptr, 1, 0) == 0 }
+}
+
+// Reads directory entries (Linux's `linux_dirent64` records) into `buf`;
+// the bytes read, 0 at the end, or -1.
+pub unsafe fn read_dir_fd(fd: i32, buf: *u8, n: i64) -> i64 {
+    let r = syscall(sysno.GETDENTS64, fd as i64, buf, n)
+    if r < 0 { -1 } else { r }
+}
+
+// Removes a file; whether it could.
+pub fn remove_file(path: str) -> bool {
+    let p = c_path(path)
+    // unlinkat(AT_FDCWD, path, 0)
+    unsafe { syscall(sysno.UNLINKAT, CWD, p.ptr, 0) == 0 }
+}
+
+// ---- calls that report failure as minus the error number ----
+//
+// `std.os` builds on these: each makes one system call and returns its
+// result, or `-errno` when it fails, the same in both profiles.
+
+pub unsafe fn read_raw(fd: i32, buf: *u8, n: i64) -> i64 {
+    syscall(sysno.READ, fd as i64, buf, n)
+}
+
+pub unsafe fn write_raw(fd: i32, buf: *u8, n: i64) -> i64 {
+    syscall(sysno.WRITE, fd as i64, buf, n)
+}
+
+// `path` must not contain a zero byte.
+pub fn open_raw(path: str, flags: i32, mode: i32) -> i64 {
+    let p = c_path(path)
+    unsafe { syscall(sysno.OPENAT, CWD, p.ptr, flags as i64, mode as i64) }
+}
+
+pub fn close_raw(fd: i32) -> i64 {
+    unsafe { syscall(sysno.CLOSE, fd as i64) }
+}
+
+pub fn fcntl_raw(fd: i32, cmd: i32, arg: i64) -> i64 {
+    unsafe { syscall(sysno.FCNTL, fd as i64, cmd as i64, arg) }
+}
+
+// Waits at most `timeout_ms` milliseconds (forever when negative) for
+// something to happen to one of `n` descriptors, once: a signal makes it
+// return `-EINTR`.
+pub unsafe fn poll_raw(fds: *PollFd, n: i64, timeout_ms: i64) -> i64 {
+    if timeout_ms < 0 {
+        return syscall(sysno.PPOLL, fds, n, 0, 0, 8)
+    }
+    // struct timespec
+    var t = [timeout_ms / 1000, timeout_ms % 1000 * 1000000]
+    syscall(sysno.PPOLL, fds, n, &t[0], 0, 8)
+}
+
+// `(read end, write end)`, both closed when a program is started.
+pub fn pipe_raw(inout fds: [i32; 2]) -> i64 {
+    // O_CLOEXEC
+    unsafe { syscall(sysno.PIPE2, &fds[0], 0x80000) }
+}
+
+pub unsafe fn read_dir_raw(fd: i32, buf: *u8, n: i64) -> i64 {
+    syscall(sysno.GETDENTS64, fd as i64, buf, n)
+}
+
+pub fn unlink_raw(path: str) -> i64 {
+    let p = c_path(path)
+    // unlinkat(AT_FDCWD, path, 0)
+    unsafe { syscall(sysno.UNLINKAT, CWD, p.ptr, 0) }
+}
+
+pub fn mkdir_raw(path: str, mode: i32) -> i64 {
+    let p = c_path(path)
+    // mkdirat(AT_FDCWD, path, mode)
+    unsafe { syscall(sysno.MKDIRAT, CWD, p.ptr, mode as i64) }
+}
+
+// Removes an empty directory.
+pub fn rmdir_raw(path: str) -> i64 {
+    let p = c_path(path)
+    // unlinkat(AT_FDCWD, path, AT_REMOVEDIR)
+    unsafe { syscall(sysno.UNLINKAT, CWD, p.ptr, 0x200) }
+}
+
+// The child's pid in the parent, zero in the child, or -errno. The child
+// must not use locks that other threads could hold when the process forks.
+pub unsafe fn fork_raw() -> i64 {
+    // clone(SIGCHLD) copies the address space, including the caller's stack.
+    syscall(sysno.CLONE, 17, 0, 0, 0, 0)
+}
+
+// Starts a program in a new process with `stdio[i]` as its file descriptor
+// `i` (-1 keeps this process's own); the child's pid, or `-errno` when it
+// cannot fork. When `execve` fails, the child writes its error number to
+// `report` (4 bytes, little-endian) and exits with 127; `report` should be
+// above 2 and close on exec, so that a started program closes it.
+pub unsafe fn spawn_raw(path: *u8, argv: **u8, envp: **u8, stdio: [i32; 3], report: i32) -> i64 {
+    let pid = fork_raw()
+    if pid == 0 {
+        reset_sigpipe()
+        for i in 0..3 {
+            if stdio[i] >= 0 && stdio[i] != i as i32 {
+                syscall(sysno.DUP3, stdio[i] as i64, i, 0)
+            }
+        }
+        for i in 0..3 {
+            if stdio[i] > 2 {
+                syscall(sysno.CLOSE, stdio[i] as i64)
+            }
+        }
+        let code = 0 - syscall(sysno.EXECVE, path, argv, envp)
+        var b = [code as u8, (code >> 8) as u8, (code >> 16) as u8, (code >> 24) as u8]
+        syscall(sysno.WRITE, report as i64, &b[0], 4)
+        syscall(sysno.EXIT_GROUP, 127)
+    }
+    pid
+}
+
+// Waits for a child once (a signal makes it return `-EINTR`); its pid, the
+// raw wait status in `status`.
+pub fn wait_raw(pid: i32, inout status: i32) -> i64 {
+    unsafe { syscall(sysno.WAIT4, pid as i64, &status, 0, 0) }
+}

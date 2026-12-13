@@ -1,0 +1,966 @@
+// Loading a program: the root file and every module it imports, each parsed
+// once. `import a.b` looks for `a/b.<target>.<profile>.jh`,
+// `a/b.<profile>.jh`, `a/b.<target>.jh`, then `a/b.jh`, next to the
+// importing file, then in each search directory. Every module also sees the
+// prelude (`std/prelude.jh`).
+
+import std.env
+import std.mem
+import std.sha256
+import std.sort
+import jihoo.json
+import ast
+import diag
+import lex
+import os
+import parse
+import target
+
+type Diag = diag.Diag
+type Span = diag.Span
+
+pub struct ModImport {
+    // The name it binds.
+    pub alias: String
+    pub module: u32
+    // `pub import`: the prelude's way of putting a module's names in every
+    // scope.
+    pub public: bool
+    pub span: Span
+}
+
+pub struct ModuleAst {
+    // The dotted name it was imported by (the root is `main`).
+    pub name: String
+    pub path: String
+    pub ast: ast.Module
+    pub imports: Vec(ModImport)
+}
+
+pub struct Ast {
+    pub modules: Vec(ModuleAst)
+    pub root: u32
+    // The same profile controls module resolution, manifests and code generation.
+    pub profile: target.Profile
+    pub prelude: Option(u32)
+    // Standard modules that encode computed type indices, if loaded.
+    pub history: Option(u32)
+    pub divisor: Option(u32)
+    // The standard memory module, identified by its loaded file.
+    pub mem: Option(u32)
+    pub world_storage: Option(u32)
+    pub world_std: Map(String, u32)
+    pub standard_modules: Set(u32)
+    // Loaded only on explicit import or when it is the root.
+    pub quantum: Option(u32)
+    pub erasure: Option(u32)
+    pub pebble: Option(u32)
+    // std.derive, loaded with the prelude: `#[derive(...)]` and tuples'
+    // `Eq`, `Ord`, `Hash`, `Show` and `Clone` use its bodies.
+    pub derive: Option(u32)
+    // The function the program starts in: `main`, or for `jihoo test` the
+    // harness the loader adds.
+    pub entry: String
+    // For `jihoo test`, the root's `#[test]` functions, in order.
+    pub tests: Vec(String)
+}
+
+// The name of the harness `jihoo test` adds to the root module.
+pub const TEST_ENTRY = "__jihoo_tests"
+
+struct Loader {
+    search: Vec(String)
+    target: String
+    profile: target.Profile
+    // By canonical path.
+    by_path: Map(String, u32)
+    modules: Vec(ModuleAst)
+}
+
+// An import a module asks for, before it is loaded.
+#[derive(Clone)]
+struct Wanted {
+    path: Vec(String)
+    alias: Option(String)
+    public: bool
+    span: Span
+}
+
+// A dependency batch shares a snapshot of the files and resolution
+// probes. Each entry still gets its own module indices and import edges.
+struct SourceCache {
+    batch: bool
+    inputs_only: bool
+    retain: bool
+    trees: Map((String, u32), (String, ast.Module))
+    bytes: i64
+    reused: i64
+    inputs: Vec(String)
+    files: Vec(ParsedFile)
+    opened: Map(String, Result(u32, String))
+    keys: Map(String, Option(String))
+    resolutions: Map((String, String), Option(String))
+}
+
+struct ParsedFile {
+    profile: target.Profile
+    digest: String
+    imports: Vec(Wanted)
+    tests: Vec(String)
+    error: Option(Diag)
+}
+
+impl SourceCache {
+    fn new(batch: bool) -> SourceCache {
+        SourceCache {
+            batch,
+            inputs_only: false,
+            inputs: Vec(String).new(),
+            retain: false,
+            trees: Map((String, u32), (String, ast.Module)).new(),
+            bytes: 0,
+            reused: 0,
+            files: Vec(ParsedFile).new(),
+            opened: Map(String, Result(u32, String)).new(),
+            keys: Map(String, Option(String)).new(),
+            resolutions: Map((String, String), Option(String)).new()
+        }
+    }
+
+    fn key(inout self, path: str) -> String {
+        self.canonical(path).unwrap_or_else(fn() { path.to_string() })
+    }
+
+    fn parse_file(inout self, path: str, file: u32, text: str) -> Result(ast.Module, Diag) {
+        if self.retain {
+            match self.trees.remove((path.to_string(), file)) {
+                Some((previous, tree)) => {
+                    self.bytes -= previous.len()
+                    if previous == text {
+                        self.reused += 1
+                        return Ok(tree)
+                    }
+                }
+                None => {}
+            }
+        }
+        parse.parse_module(file, lex.lex(file, text)?)
+    }
+
+    fn canonical(inout self, path: str) -> Option(String) {
+        if !self.batch { return os.canonical(path) }
+        let name = path.to_string()
+        match self.keys.get(name) {
+            Some(k) => k.clone()
+            None => {
+                let k = os.canonical(path)
+                self.keys.insert(name.clone(), k.clone())
+                k
+            }
+        }
+    }
+
+    fn open(
+        inout self,
+        path: str,
+        key: String,
+        inout sources: diag.Sources
+    ) -> Result(u32, String) {
+        match self.opened.get(key) {
+            Some(Ok(id)) => return Ok(id)
+            Some(Err(e)) => return Err(e.clone())
+            None => {}
+        }
+        let source = match os.read_file(path) {
+            Ok(text) => text
+            Err(e) => {
+                self.opened.insert(key.clone(), Err(e.clone()))
+                return Err(e)
+            }
+        }
+        let digest = if self.inputs_only {
+            String.new()
+        } else {
+            sha256.hex(sha256.digest(source.as_bytes())[..])
+        }
+        let id = sources.add(path.to_string(), source)
+        var parsed = ParsedFile {
+            profile: target.Profile.Native, digest, imports: Vec(Wanted).new(),
+            tests: Vec(String).new(), error: None
+        }
+        match lex.lex(id, sources.files[id as i64].text.as_str()) {
+            Ok(tokens) => {
+                match parse.parse_module(id, tokens) {
+                    Ok(module) => {
+                        parsed.profile = profile_of(module)
+                        parsed.imports = import_requests(module)
+                        parsed.tests = test_names(module)
+                    }
+                    Err(d) => parsed.error = Some(d)
+                }
+            }
+            Err(d) => parsed.error = Some(d)
+        }
+        self.files.push(parsed)
+        self.opened.insert(key.clone(), Ok(id))
+        Ok(id)
+    }
+
+    fn find(inout self, base: str, arch: str, profile: str) -> Option(String) {
+        if !self.batch { return probe(base, arch, profile) }
+        // A snapshot belongs to a single target and search configuration.
+        let key = (base.to_string(), profile.to_string())
+        match self.resolutions.get(key) {
+            Some(found) => found.clone()
+            None => {
+                let found = probe(base, arch, profile)
+                self.resolutions.insert(key.clone(), found.clone())
+                found
+            }
+        }
+    }
+}
+
+fn probe(base: str, arch: str, profile: str) -> Option(String) {
+    let both = base + "." + arch + "." + profile + ".jh"
+    let platform = base + "." + profile + ".jh"
+    let target_path = base + "." + arch + ".jh"
+    let plain = base + ".jh"
+    for p in [both, platform, target_path, plain] {
+        if os.exists(p.as_str()) { return Some(p.clone()) }
+    }
+    None
+}
+
+fn import_requests(module: ast.Module) -> Vec(Wanted) {
+    var wanted = Vec(Wanted).new()
+    for it in module.items {
+        match it.kind {
+            Import(imp) => wanted.push(Wanted {
+                path: imp.path.clone(), alias: imp.alias.clone(), public: it.public, span: it.span
+            })
+            _ => {}
+        }
+    }
+    wanted
+}
+
+fn test_names(module: ast.Module) -> Vec(String) {
+    var names = Vec(String).new()
+    for it in module.items {
+        let Fn(f) = it.kind else { continue }
+        let plain = match f.kind { Normal => true, _ => false }
+        if !plain || f.is_unsafe || f.params.len() > 0 || f.ret.is_some() { continue }
+        for a in it.attrs {
+            if a.name == "test" {
+                names.push(f.name.clone())
+                break
+            }
+        }
+    }
+    names
+}
+
+pub fn default_search(extra: Vec(String)) -> Vec(String) {
+    var s = extra.clone()
+    match env.get("JIHOO_PATH") {
+        Some(p) => {
+            for d in p.split(":") {
+                if d.len > 0 {
+                    s.push(d.to_string())
+                }
+            }
+        }
+        None => {}
+    }
+    // The checkout's (or the installed) standard library, above the
+    // compiler's own file.
+    match os.current_exe() {
+        Some(exe) => {
+            var anc = os.parent(exe.as_str()).to_string()
+            loop {
+                let lib = os.join(anc.as_str(), "lib")
+                if os.exists(os.join(lib.as_str(), "std/prelude.jh").as_str()) {
+                    s.push(lib)
+                    break
+                }
+                let share = os.join(anc.as_str(), "share/jihoo/lib")
+                if os.exists(os.join(share.as_str(), "std/prelude.jh").as_str()) {
+                    s.push(share)
+                    break
+                }
+                let up = os.parent(anc.as_str()).to_string()
+                if up == anc || anc.len() == 0 {
+                    break
+                }
+                anc = up
+            }
+        }
+        None => {}
+    }
+    s
+}
+
+// A service borrows each syntax tree for the duration of one compilation.
+// Spans contain the file index, so the same file at another index needs a
+// separate tree. Search paths, import edges and file contents are refreshed
+// on every request, including after a missing file appears.
+pub struct Session {
+    cache: SourceCache
+    pub reused: i64
+}
+
+impl Session {
+    pub fn new() -> Session {
+        var cache = SourceCache.new(false)
+        cache.retain = true
+        Session { cache, reused: 0 }
+    }
+
+    pub fn read(
+        inout self, path: str, sink search: Vec(String), arch: str, inout sources: diag.Sources,
+        no_prelude: bool, freestanding: bool
+    ) -> Result(Ast, Diag) {
+        self.cache.reused = 0
+        let loaded = load_all(
+            path, search, arch, &sources, no_prelude, Map(String, String).new(), false,
+            freestanding, &self.cache
+        )
+        self.reused = self.cache.reused
+        loaded
+    }
+
+    pub fn release(inout self, sink program: Ast, sources: diag.Sources) {
+        match program {
+            Ast { modules, .. } => for m in modules.into_iter() {
+                match m {
+                    ModuleAst { path, ast, .. } => {
+                        let text = sources.files[ast.file as i64].text
+                        if text.len() > 4 << 20 { continue }
+                        if self.cache.trees.len() >= 256 ||
+                            self.cache.bytes + text.len() > 4 << 20 {
+                            self.cache.trees.clear()
+                            self.cache.bytes = 0
+                        }
+                        self.cache.bytes += text.len()
+                        self.cache.trees.insert((path, ast.file), (text.clone(), ast))
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn load(
+    root: str,
+    sink search: Vec(String),
+    target: str,
+    inout sources: diag.Sources,
+    no_prelude: bool,
+    tests: bool,
+    freestanding: bool
+) -> Result(Ast, Diag) {
+    var cache = SourceCache.new(false)
+    load_all(
+        root, search, target, &sources, no_prelude && !tests, Map(String, String).new(),
+        tests, freestanding, &cache
+    )
+}
+
+// The key of a file in an overlay: its canonical path, or the path itself
+// if it does not exist.
+pub fn file_key(path: str) -> String {
+    match os.canonical(path) {
+        Some(k) => k
+        None => path.to_string()
+    }
+}
+
+// Loads with some files' text given by `overlay`, by `file_key`, instead
+// of read: an editor's unsaved buffers.
+pub fn load_with(
+    root: str,
+    sink search: Vec(String),
+    target: str,
+    inout sources: diag.Sources,
+    freestanding: bool,
+    overlay: Map(String, String)
+) -> Result(Ast, Diag) {
+    var cache = SourceCache.new(false)
+    load_all(root, search, target, &sources, false, overlay, false, freestanding, &cache)
+}
+
+fn load_all(
+    root: str,
+    sink search: Vec(String),
+    arch: str,
+    inout sources: diag.Sources,
+    no_prelude: bool,
+    overlay: Map(String, String),
+    tests: bool,
+    freestanding: bool,
+    inout cache: SourceCache
+) -> Result(Ast, Diag) {
+    var l = Loader {
+        search,
+        target: arch.to_string(),
+        profile: if freestanding { target.Profile.Freestanding } else { target.Profile.Native },
+        by_path: Map(String, u32).new(),
+        modules: Vec(ModuleAst).new()
+    }
+    let name = l.root_name(root, &cache)
+    let root_idx = l.load_file(root, name.as_str(), Span.new(0, 0, 0), &sources, overlay, &cache)?
+    var prelude: Option(u32) = None
+    if !no_prelude {
+        var p = Vec(String).new()
+        p.push("std".to_string())
+        p.push("prelude".to_string())
+        match l.find(p, root, &cache) {
+            Some(f) => prelude = Some(l.load_file(
+                f.as_str(),
+                "std.prelude",
+                Span.new(0, 0, 0),
+                &sources,
+                overlay,
+                &cache
+            )?)
+            None => return Err(Diag.new(
+                Span.new(0, 0, 0),
+                "cannot find the standard library (std/prelude.jh); set JIHOO_PATH or pass -I"
+            ))
+        }
+    }
+    var derive: Option(u32) = None
+    if !no_prelude {
+        var p = Vec(String).new()
+        p.push("std".to_string())
+        p.push("derive".to_string())
+        match l.find(p, root, &cache) {
+            Some(f) => derive = Some(l.load_file(
+                f.as_str(),
+                "std.derive",
+                Span.new(0, 0, 0),
+                &sources,
+                overlay,
+                &cache
+            )?)
+            None => return Err(Diag.new(
+                Span.new(0, 0, 0),
+                "cannot find std/derive.jh, which the prelude needs"
+            ))
+        }
+    }
+    var entry = String.from("main")
+    var names = Vec(String).new()
+    if tests {
+        names = l.add_tests(root_idx, root, &sources, overlay, &cache)?
+        entry = String.from(TEST_ENTRY)
+    }
+    let history = l.standard_module("std/history", &cache)
+    let divisor = l.standard_module("std/divisor", &cache)
+    let mem = l.standard_module("std/mem", &cache)
+    let world_storage = l.standard_module("std/world_storage", &cache)
+    var world_std = Map(String, u32).new()
+    for name in ["vec", "map", "string", "io"] {
+        match l.standard_module(("std/" + name).as_str(), &cache) {
+            Some(m) => { world_std.insert(name.to_string(), m); }
+            None => {}
+        }
+    }
+    var standard_modules = Set(u32).new()
+    for i, m in l.modules {
+        if m.name.as_str().starts_with("std.") && l.root_name(m.path.as_str(), &cache) == m.name {
+            standard_modules.insert(i as u32)
+        }
+    }
+    let quantum = l.standard_module("std/quantum", &cache)
+    let erasure = l.standard_module("std/erasure", &cache)
+    let pebble = l.standard_module("std/pebble", &cache)
+    match l {
+        Loader { modules, profile, .. } => Ok(Ast {
+            modules: modules,
+            root: root_idx,
+            profile,
+            prelude: prelude,
+            history: history,
+            divisor: divisor,
+            mem: mem,
+            world_storage: world_storage,
+            world_std: world_std,
+            standard_modules: standard_modules,
+            quantum: quantum,
+            erasure: erasure,
+            pebble: pebble,
+            derive: derive,
+            entry: entry,
+            tests: names
+        })
+    }
+}
+
+fn profile_of(module: ast.Module) -> target.Profile {
+    for name in module.attrs {
+        match target.Profile.parse(name.as_str()) {
+            Some(p) => return p
+            None => {}
+        }
+    }
+    target.Profile.Native
+}
+
+impl Loader {
+    // Adds the test harness and returns the names of the tests it runs:
+    // the free functions with `#[test]` that take nothing and return nothing
+    // (sema reports the others) of the root and of every module it loads
+    // outside the standard library, named with their module but for the
+    // root's. Each module with tests gets `__jihoo_run_test(name)`, which
+    // can call its private functions, and the root the entry, which asks
+    // each module in turn.
+    fn add_tests(
+        inout self,
+        root_idx: u32,
+        root: str,
+        inout sources: diag.Sources,
+        overlay: Map(String, String),
+        inout cache: SourceCache
+    ) -> Result(Vec(String), Diag) {
+        var names = Vec(String).new()
+        // `__jihoo_run_test` calls: the root's, then `__jihoo_m<i>.`'s.
+        var calls = Vec(String).new()
+        for i in 0..self.modules.len() {
+            let own = i == root_idx as i64
+            if !own && self.modules[i].name.as_str().starts_with("std.") { continue }
+            var prefix = String.new()
+            if !own {
+                prefix = self.modules[i].name.clone()
+                prefix.push('.')
+            }
+            let tests = if cache.batch {
+                cache.files[self.modules[i].ast.file as i64].tests.clone()
+            } else { test_names(self.modules[i].ast) }
+            if tests.is_empty() { continue }
+            var text = String.new()
+            if !cache.batch {
+                text.push_str("pub fn __jihoo_run_test(__jihoo_name: str) -> bool {\n")
+            }
+            for t in tests {
+                let name = prefix.as_str() + t.as_str()
+                if !cache.batch {
+                    text.push_str("    if __jihoo_name == \"")
+                    text.push_str(name.as_str())
+                    text.push_str("\" {\n        ")
+                    text.push_str(t.as_str())
+                    text.push_str("()\n        return true\n    }\n")
+                }
+                names.push(name)
+            }
+            if !cache.batch {
+                text.push_str("    false\n}\n")
+                self.add_items(i, text, &sources)?
+            }
+            if own {
+                calls.push(String.from("__jihoo_run_test"))
+            } else {
+                let alias = "__jihoo_m" + i.to_string().as_str()
+                let span = Span.new(self.modules[root_idx as i64].ast.file, 0, 0)
+                self.modules[root_idx as i64].imports.push(ModImport {
+                    alias: alias.clone(),
+                    module: i as u32,
+                    public: false,
+                    span: span
+                })
+                calls.push(alias + ".__jihoo_run_test")
+            }
+        }
+        // The entry sees std.env as `__jihoo_env`.
+        var path = Vec(String).new()
+        path.push(String.from("std"))
+        path.push(String.from("env"))
+        let at = Span.new(self.modules[root_idx as i64].ast.file, 0, 0)
+        let p = match self.find(path, root, &cache) {
+            Some(p) => p
+            None => return Err(Diag.new(at, "cannot find module `std.env`, which tests need"))
+        }
+        let m = self.load_file(p.as_str(), "std.env", at, &sources, overlay, &cache)?
+        self.modules[root_idx as i64].imports.push(ModImport {
+            alias: String.from("__jihoo_env"),
+            module: m,
+            public: false,
+            span: at
+        })
+        if cache.batch { return Ok(names) }
+        var text = String.from("fn ")
+        text.push_str(TEST_ENTRY)
+        text.push_str(
+            "() -> i32 {\n    let __jihoo_args = __jihoo_env.args()\n    if __jihoo_args.len() != 2 { return 2 }\n    let __jihoo_name = __jihoo_args[1]\n"
+        )
+        for c in calls {
+            text.push_str("    if ")
+            text.push_str(c.as_str())
+            text.push_str("(__jihoo_name) { return 0 }\n")
+        }
+        text.push_str("    2\n}\n")
+        self.add_items(root_idx as i64, text, &sources)?
+        Ok(names)
+    }
+
+    // Parses generated source into a module's items.
+    fn add_items(
+        inout self,
+        module: i64,
+        sink text: String,
+        inout sources: diag.Sources
+    ) -> Result((), Diag) {
+        let file = sources.add(String.from("<tests>"), text)
+        let toks = lex.lex(file, sources.files[file as i64].text.as_str())?
+        var parsed = parse.parse_module(file, toks)?
+        for it in mem.take(&parsed.items).into_iter() {
+            self.modules[module].ast.items.push(it)
+        }
+        Ok(())
+    }
+
+    // The root module's name: `main`, or for a file of the standard library
+    // its module's, such as `std.map` for `std/map.x86_64.jh`, so that it
+    // sees the library's private items and is not loaded twice.
+    fn root_name(self, root: str, inout cache: SourceCache) -> String {
+        let Some(file) = cache.canonical(root) else { return String.from("main") }
+        for d in self.search {
+            let Some(dir) = cache.canonical(os.join(d.as_str(), "std").as_str()) else { continue }
+            let prefix = dir + "/"
+            let f = file.as_str()
+            if !f.starts_with(prefix.as_str()) { continue }
+            var name = String.from("std.")
+            var i = prefix.len()
+            while i < f.len && f[i] != '.' {
+                name.push(if f[i] == '/' { '.' } else { f[i] })
+                i += 1
+            }
+            return name
+        }
+        String.from("main")
+    }
+
+    // Whether an item of a loaded module derives a trait.
+    fn any_derive(self) -> bool {
+        for m in self.modules {
+            for it in m.ast.items {
+                for a in it.attrs {
+                    if a.name == "derive" && a.args.len() > 0 {
+                        return true
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn find(self, path: Vec(String), from: str, inout cache: SourceCache) -> Option(String) {
+        var rel = String.new()
+        for i, p in path {
+            if i > 0 {
+                rel.push('/')
+            }
+            rel.push_str(p.as_str())
+        }
+        match self.find_in(os.parent(from), rel.as_str(), &cache) {
+            Some(p) => return Some(p)
+            None => {}
+        }
+        for d in self.search {
+            let Some(p) = self.find_in(d.as_str(), rel.as_str(), &cache) else { continue }
+            return Some(p)
+        }
+        None
+    }
+
+    fn find_in(self, dir: str, rel: str, inout cache: SourceCache) -> Option(String) {
+        let base = os.join(dir, rel)
+        cache.find(base.as_str(), self.target.as_str(), self.profile.name())
+    }
+
+    fn standard_module(self, rel: str, inout cache: SourceCache) -> Option(u32) {
+        for d in self.search {
+            let Some(p) = self.find_in(d.as_str(), rel, &cache) else { continue }
+            let key = cache.key(p.as_str())
+            let Some(id) = self.by_path.get(key) else { return None }
+            return Some(id)
+        }
+        None
+    }
+
+    fn load_file(
+        inout self,
+        path: str,
+        name: str,
+        at: Span,
+        inout sources: diag.Sources,
+        overlay: Map(String, String),
+        inout cache: SourceCache
+    ) -> Result(u32, Diag) {
+        let key = cache.key(path)
+        if cache.inputs_only { cache.inputs.push(path.to_string()) }
+        match self.by_path.get(key) {
+            Some(i) => return Ok(i)
+            None => {}
+        }
+        let (module, wanted) = if cache.batch {
+            let file = match cache.open(path, key, &sources) {
+                Ok(id) => id
+                Err(e) => return Err(Diag.new(
+                    at,
+                    ("cannot read " + path + ": " + e.as_str()).as_str()
+                ))
+            }
+            let parsed = cache.files[file as i64]
+            match parsed.error {
+                Some(d) => return Err(Diag.new(d.span, d.msg.as_str()))
+                None => {}
+            }
+            // Only the cached physical file index is needed for manifests.
+            (
+                ast.Module { file, attrs: Vec(String).new(), items: Vec(ast.Item).new() },
+                parsed.imports.clone()
+            )
+        } else {
+            let text = match read(path, overlay) {
+                Ok(t) => t
+                Err(e) => return Err(Diag.new(
+                    at,
+                    ("cannot read " + path + ": " + e.as_str()).as_str()
+                ))
+            }
+            let file = sources.add(path.to_string(), text)
+            let module = cache.parse_file(path, file, sources.files[file as i64].text.as_str())?
+            let wanted = import_requests(module)
+            (module, wanted)
+        }
+        // Select the profile from the parsed root before resolving even
+        // its first import. This also keeps unsaved buffers and manifests
+        // consistent without reading or lexing the root a second time.
+        if self.modules.is_empty() {
+            let declared = if cache.batch { cache.files[module.file as i64].profile }
+            else { profile_of(module) }
+            let start = Span.new(module.file, 0, 0)
+            if self.target == "wasm32" {
+                if self.profile.bare() || declared.bare() {
+                    return Err(Diag.new(
+                        start,
+                        "wasm32 selects WASI and cannot use the freestanding Linux or UEFI profile"
+                    ))
+                }
+                self.profile = target.Profile.Wasi
+            } else if self.profile.bare() {
+                if declared.name() == "uefi" {
+                    return Err(Diag.new(start, "--freestanding conflicts with #![uefi]"))
+                }
+            } else {
+                self.profile = declared
+            }
+        }
+        let idx = self.modules.len() as u32
+        self.by_path.insert(key, idx)
+        self.modules.push(ModuleAst {
+            name: name.to_string(),
+            path: path.to_string(),
+            ast: module,
+            imports: Vec(ModImport).new()
+        })
+        var imports = Vec(ModImport).new()
+        for w in wanted {
+            let dotted = dots(w.path)
+            let p = match self.find(w.path, path, &cache) {
+                Some(p) => p
+                None => return Err(Diag.new(w.span, ("cannot find module `" + dotted.as_str() +
+                    "`").as_str()))
+            }
+            let m = self.load_file(p.as_str(), dotted.as_str(), w.span, &sources, overlay, &cache)?
+            let alias = match w.alias {
+                Some(a) => a.clone()
+                None => w.path[w.path.len() - 1].clone()
+            }
+            imports.push(ModImport { alias: alias, module: m, public: w.public, span: w.span })
+        }
+        self.modules[idx as i64].imports = imports
+        Ok(idx)
+    }
+}
+
+fn read(path: str, overlay: Map(String, String)) -> Result(String, String) {
+    if overlay.len() > 0 {
+        match overlay.get(file_key(path)) {
+            Some(t) => return Ok(t.clone())
+            None => {}
+        }
+    }
+    os.read_file(path)
+}
+
+fn dots(path: Vec(String)) -> String {
+    var s = String.new()
+    for i, p in path {
+        if i > 0 {
+            s.push('.')
+        }
+        s.push_str(p.as_str())
+    }
+    s
+}
+
+// Use the same resolved input identity for retained frontend results and
+// persisted native objects. Keep ordered fields, including generated test
+// sources and implicit imports. Neither timestamps nor sizes identify text.
+pub fn identity(
+    a: Ast, sources: diag.Sources, tgt: target.Target, checked: bool, library: bool
+) -> Vec(String) {
+    var key = Vec(String).new()
+    key.push(tgt.name().to_string())
+    key.push(a.profile.name().to_string())
+    key.push(checked.to_string())
+    key.push(library.to_string())
+    key.push(a.root.to_string())
+    key.push(a.entry.clone())
+    for slot in [a.prelude, a.derive, a.mem, a.history, a.divisor, a.quantum, a.erasure,
+        a.pebble, a.world_storage] {
+            key.push(slot.unwrap_or(0xffffffff).to_string())
+        }
+    for name in ["vec", "map", "string", "io"] {
+        match a.world_std.get(name.to_string()) {
+            Some(m) => key.push(m.to_string())
+            None => key.push(String.new())
+        }
+    }
+    key.push(a.tests.len().to_string())
+    for name in a.tests { key.push(name.clone()) }
+    key.push(sources.files.len().to_string())
+    for file in sources.files {
+        key.push(file.path.clone())
+        key.push(file.text.clone())
+    }
+    key.push(a.modules.len().to_string())
+    for i, m in a.modules {
+        key.push(m.name.clone())
+        key.push(m.path.clone())
+        key.push(m.ast.file.to_string())
+        key.push(a.standard_modules.contains(i as u32).to_string())
+        key.push(m.imports.len().to_string())
+        for edge in m.imports {
+            key.push(edge.module.to_string())
+            key.push(edge.alias.clone())
+            key.push(edge.public.to_string())
+        }
+    }
+    key
+}
+
+// Paths as opened, for the manifest, and canonical paths for dependency
+// consumers. Synthetic harness snippets never enter the physical file list.
+pub fn dependencies(a: Ast, sources: diag.Sources, tgt: target.Target, manifest: bool) -> String {
+    if manifest {
+        var cache = SourceCache.new(false)
+        return manifest_text(a, sources, tgt, &cache)
+    }
+    var paths = Vec(String).new()
+    for m in a.modules { paths.push(file_key(m.path.as_str())) }
+    sort.sort_by(&paths, fn(x, y) { x.as_str() < y.as_str() })
+    paths.dedup()
+    var out = String.new()
+    for p in paths {
+        out.push_str(p.as_str())
+        out.push('\n')
+    }
+    out
+}
+
+fn manifest_text(
+    a: Ast,
+    sources: diag.Sources,
+    tgt: target.Target,
+    inout cache: SourceCache
+) -> String {
+    var modules = Vec(json.Json).new()
+    for m in a.modules {
+        var edges = Vec(json.Json).new()
+        for imp in m.imports {
+            edges.push(json.obj().with("alias", json.text(imp.alias.as_str())).with(
+                "module", json.int(imp.module as i64)
+            ).with("public", json.Json.Bool(imp.public)))
+        }
+        modules.push(
+            json.obj().with("name", json.text(m.name.as_str())).with(
+                "path", json.text(m.path.as_str())
+            ).with("real", json.text(cache.key(m.path.as_str()).as_str())).with(
+                "imports",
+                json.Json.Arr(edges)
+            )
+        )
+    }
+    var files = Vec(json.Json).new()
+    for m in a.modules {
+        let id = m.ast.file as i64
+        let sum = if cache.batch { cache.files[id].digest.clone() } else {
+            sha256.hex(sha256.digest(sources.files[id].text.as_bytes())[..])
+        }
+        files.push(json.obj().with("path", json.text(m.path.as_str())).with(
+            "sha256", json.text(sum.as_str())
+        ))
+    }
+    var implicit = Vec(json.Json).new()
+    for slot in [a.prelude, a.derive, a.mem, a.history, a.divisor, a.quantum, a.erasure, a.pebble] {
+        implicit.push(match slot { Some(id) => json.int(id as i64), None => json.Json.Null })
+    }
+    var tests = Vec(json.Json).new()
+    for name in a.tests { tests.push(json.text(name.as_str())) }
+    json.obj().with("schema", json.int(1)).with("target", json.text(tgt.name())).with(
+        "profile", json.text(a.profile.name())
+    ).with("root", json.int(a.root as i64)).with("modules", json.Json.Arr(modules)).with(
+        "files", json.Json.Arr(files)
+    ).with("implicit", json.Json.Arr(implicit)).with("tests", json.Json.Arr(tests)).with(
+        "entry", json.text(a.entry.as_str())
+    ).to_text() + "\n"
+}
+
+pub fn manifest_batch(
+    paths: [str],
+    search: Vec(String),
+    tgt: target.Target,
+    tests: bool,
+    no_prelude: bool,
+    freestanding: bool,
+    inputs_only: bool
+) {
+    var cache = SourceCache.new(true)
+    cache.inputs_only = inputs_only
+    var sources = diag.Sources.new()
+    let overlay = Map(String, String).new()
+    for path in paths {
+        let loaded = load_all(
+            path,
+            search.clone(),
+            tgt.name(),
+            &sources,
+            no_prelude && !tests,
+            overlay,
+            tests,
+            freestanding,
+            &cache
+        )
+        if inputs_only {
+            // Include files reached before a load error. Negative tests may
+            // depend on a syntax error in an imported module.
+            var files = Vec(json.Json).new()
+            sort.sort_by(&cache.inputs, fn(a, b) { a.as_str() < b.as_str() })
+            cache.inputs.dedup()
+            for name in cache.inputs { files.push(json.text(name.as_str())) }
+            println(json.Json.Arr(files).to_text())
+            cache.inputs.clear()
+            continue
+        }
+        match loaded {
+            Ok(a) => print(manifest_text(a, sources, tgt, &cache))
+            Err(d) => println(json.obj().with("path", json.text(path)).with(
+                "error", json.text(d.msg.as_str())
+            ).to_text())
+        }
+    }
+}
