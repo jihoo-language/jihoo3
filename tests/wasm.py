@@ -133,7 +133,7 @@ def test(compiler, directory):
     for case in ("comptime_heap", "dyn_traits", "dyn_closures", "int128_runtime", "float_show",
                  "basics", "loops", "match_views", "enums", "borrows_ok", "array_drop",
                  "static_none", "static_init", "static_null", "ffi_strings", "trig",
-                 "quantum_circuit"):
+                 "reversible_inverse"):
         source = Path("tests/run") / f"{case}.jh"
         expected = b"".join(line + b"\n" for line in re.findall(
             rb"^[ \t]*//> ?(.*)$", source.read_bytes(), re.MULTILINE))

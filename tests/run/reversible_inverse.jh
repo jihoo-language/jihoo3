@@ -1,4 +1,4 @@
-import quantum_modules.reversal
+import reversible_modules.reversal
 import std.mem
 
 fn invoke(comptime f: fn(inout u32, u32), inout value: u32) {

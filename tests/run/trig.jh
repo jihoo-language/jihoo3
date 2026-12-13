@@ -1,6 +1,5 @@
 import std.float
 import std.trig
-import std.quantum as q
 
 fn close(x: f64, expected: u64) -> bool {
     let bits = x.to_bits()
@@ -40,13 +39,6 @@ fn main() {
     check(0x4415af1d78b58c40, 0xbfe4a5e605fd6450, 0x3fe872720fc60d3d)
     check(0x7fefffffffffffff, 0x3f7452fc98b34e97, 0xbfefffe62ecfab75)
 
-    var circuit = q.Circuit.new()
-    var target = q.alloc_zero(&circuit)
-    q.p(&circuit, f64.from_bits(0x7fefffffffffffff), &target)
-    q.finish(&circuit, move target)
-    let phase = circuit.gates()[0].matrix.u11
-    assert(close(phase.re, 0xbfefffe62ecfab75) && close(phase.im, 0x3f7452fc98b34e97),
-        "phase gate")
     println("sine and cosine ok")
     //> sine and cosine ok
 }

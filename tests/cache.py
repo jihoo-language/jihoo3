@@ -246,6 +246,12 @@ def dependencies(compiler, tmp):
         out = okay(call(compiler, "deps", source, "--manifest", "-I", inc, *args))
         return json.loads(out.stdout)
 
+    # Consumers of schema 1 use positional IDs, including the reserved slot.
+    for fixture, module, slot in (("erasure", "std.erasure", 6), ("pebbling", "std.pebble", 7)):
+        data = json.loads(okay(call(compiler, "deps", "--manifest", f"examples/{fixture}.jh")).stdout)
+        assert data["schema"] == 1 and data["implicit"][5] is None
+        assert data["modules"][data["implicit"][slot]]["name"] == module
+
     native = manifest("--target", "aarch64", "--lib")
     files = {Path(f["path"]).name: f for f in native["files"]}
     assert "mylib.aarch64.jh" in files and "mylib.jh" not in files

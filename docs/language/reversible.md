@@ -50,19 +50,6 @@ or to its `inverse` and call it directly. The builtin requires a named
 reversible declaration, including when its operand comes through such a
 parameter.
 
-### Quantum compute routines
-
-A quantum reversible routine takes an `inout std.quantum.Circuit`, zero or
-more shared `Qubit` controls, and an `inout Qubit` scratch. Its unit-returning
-body composes `std.quantum.x`, `cnot`, `toffoli` and other certified quantum
-reversible routines. The compiler checks that each call's operands are
-distinct and all gate targets are the scratch parameter. The inverse
-reverses the gate order and calls the partner of each nested pair.
-Phase gates, rotations and measurement are outside this `qfree` subset.
-
-`with_ancilla1` and `with_ancilla2` use this guarantee to uncompute scratch.
-[Quantum circuits guide](quantum.md)
-
 ### Owned state and sink slots
 
 A reversible function can have one `sink T` slot and a matching

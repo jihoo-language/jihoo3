@@ -193,8 +193,11 @@ the implicit standard prelude and derive module. It uses the same
 `--manifest` writes one JSON object with its schema version, target, profile,
 root, ordered module graph, and SHA-256 digests of the source bytes as loaded.
 Module records include their original and canonical paths and their resolved
-imports. Generated harness snippets have no physical dependency path. A
-load error is reported as it is for the other commands.
+imports. Generated harness snippets have no physical dependency path.
+In schema 1, the `implicit` array lists module IDs for the prelude, derive,
+mem, history, divisor, a reserved slot, erasure and pebble, in that order.
+The reserved slot and absent modules use `null`. Load errors are reported
+as for the other commands.
 
 `jihoo deps --manifest-batch [--target T] [--lib] [--tests] [-I DIR] -- <files...>`
 writes one JSON line per entry, in argument order. Successful lines have

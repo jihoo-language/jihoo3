@@ -52,7 +52,6 @@ pub struct Ast {
     pub world_std: Map(String, u32)
     pub standard_modules: Set(u32)
     // Loaded only on explicit import or when it is the root.
-    pub quantum: Option(u32)
     pub erasure: Option(u32)
     pub pebble: Option(u32)
     // std.derive, loaded with the prelude: `#[derive(...)]` and tuples'
@@ -473,7 +472,6 @@ fn load_all(
             standard_modules.insert(i as u32)
         }
     }
-    let quantum = l.standard_module("std/quantum", &cache)
     let erasure = l.standard_module("std/erasure", &cache)
     let pebble = l.standard_module("std/pebble", &cache)
     match l {
@@ -488,7 +486,6 @@ fn load_all(
             world_storage: world_storage,
             world_std: world_std,
             standard_modules: standard_modules,
-            quantum: quantum,
             erasure: erasure,
             pebble: pebble,
             derive: derive,
@@ -820,10 +817,18 @@ pub fn identity(
     key.push(library.to_string())
     key.push(a.root.to_string())
     key.push(a.entry.clone())
-    for slot in [a.prelude, a.derive, a.mem, a.history, a.divisor, a.quantum, a.erasure,
-        a.pebble, a.world_storage] {
-            key.push(slot.unwrap_or(0xffffffff).to_string())
-        }
+    for slot in [
+        a.prelude,
+        a.derive,
+        a.mem,
+        a.history,
+        a.divisor,
+        a.erasure,
+        a.pebble,
+        a.world_storage
+    ] {
+        key.push(slot.unwrap_or(0xffffffff).to_string())
+    }
     for name in ["vec", "map", "string", "io"] {
         match a.world_std.get(name.to_string()) {
             Some(m) => key.push(m.to_string())
@@ -906,7 +911,8 @@ fn manifest_text(
         ))
     }
     var implicit = Vec(json.Json).new()
-    for slot in [a.prelude, a.derive, a.mem, a.history, a.divisor, a.quantum, a.erasure, a.pebble] {
+    // Schema 1 reserves slot 5. Keep later module IDs in their original positions.
+    for slot in [a.prelude, a.derive, a.mem, a.history, a.divisor, None, a.erasure, a.pebble] {
         implicit.push(match slot { Some(id) => json.int(id as i64), None => json.Json.Null })
     }
     var tests = Vec(json.Json).new()
