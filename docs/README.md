@@ -3,7 +3,7 @@
 ## Project
 
 - [Build the compiler and run a program](../README.md)
-- [Roadmap, typing rules and weakening](../ROADMAP.md)
+- [Roadmap, typing rules, weakening and substitution](../ROADMAP.md)
 - [Formal verification-driven development (FVDD)](../FVDD.md)
 - [Kernel source](../kernel/typing.jh) · [Typing proof](../proofs/Typing.lean) · [Native cases](../tests/kernel.jh)
 - [Contributor guide](../AGENTS.md)

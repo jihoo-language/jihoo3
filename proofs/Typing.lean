@@ -3,6 +3,8 @@ import Lean.Util.CollectAxioms
 
 namespace Kernel
 
+/-! ## Typing and structural rules -/
+
 inductive Term where
   | tru
   | fls
@@ -30,6 +32,23 @@ theorem no_empty (t : Term) : ¬Derives [] t .empty := by
   intro d
   cases d with
   | var h => cases h
+
+theorem Lookup.read (d : Lookup Γ n a) : ∃ h : n < Γ.length, Γ[n] = a := by
+  induction d with
+  | here => exact ⟨Nat.zero_lt_succ _, rfl⟩
+  | there _ ih =>
+    obtain ⟨h, eq⟩ := ih
+    exact ⟨Nat.succ_lt_succ h, eq⟩
+
+theorem Derives.unique (d : Derives Γ t a) (other : Derives Γ t b) : a = b := by
+  cases d with
+  | tru | fls => cases other <;> rfl
+  | var h =>
+    cases other with
+    | var k =>
+      obtain ⟨_, x⟩ := h.read
+      obtain ⟨_, y⟩ := k.read
+      exact x.symm.trans y
 
 -- Weakening adds one assumption at the head. This relation describes
 -- the change of syntax without referring to machine integers or a checker.
@@ -60,6 +79,42 @@ theorem Shift.reflect (s : Shift t u) (d : Derives (b :: Γ) u a) : Derives Γ t
     cases d with
     | var h => exact .var h.tail
 
+-- Only Var(0) uses the replacement. Its index must be nonnegative.
+-- Scope and type are checked separately in the smaller context.
+def NonnegativeIndex : Term → Prop
+  | .tru | .fls | .var (.ofNat _) => True
+  | .var (.negSucc _) => False
+
+inductive Subst : Term → Term → Term → Prop where
+  | head : NonnegativeIndex r → Subst (.var (.ofNat 0)) r r
+  | shifted : Shift u t → Subst t r u
+
+theorem substitution (body : Derives (a :: Γ) t b) (arg : Derives Γ r a) :
+    ∃ u, Subst t r u ∧ Derives Γ u b := by
+  cases body with
+  | tru => exact ⟨_, .shifted .tru, .tru⟩
+  | fls => exact ⟨_, .shifted .fls, .fls⟩
+  | var h =>
+    cases h with
+    | here => exact ⟨r, .head (by cases arg <;> exact True.intro), arg⟩
+    | there tail => exact ⟨_, .shifted .var, .var tail⟩
+
+-- The reverse implication for substitution at zero needs uniqueness of types.
+theorem Subst.reflect (s : Subst t r u) (arg : Derives Γ r a)
+    (d : Derives Γ u b) : Derives (a :: Γ) t b := by
+  cases s with
+  | head _ =>
+    cases arg.unique d
+    exact .var .here
+  | shifted old =>
+    cases old with
+    | tru | fls => cases d <;> constructor
+    | var =>
+      cases d with
+      | var h => exact .var (.there h)
+
+/-! ## Signed indices and the Jihoo source -/
+
 def maxI64 : Nat := 2 ^ 63 - 1
 
 theorem index_limits :
@@ -88,11 +143,30 @@ inductive ShiftTest where
   | below (limit : Nat)
   deriving Lean.ToExpr
 
+inductive Argument where
+  | original
+  | replacement
+  deriving Lean.ToExpr
+
+inductive ZeroTest where
+  | negative
+  | positive
+  | nonzero
+  deriving Lean.ToExpr
+
+structure SubstCode where
+  rejectReplacement : ZeroTest
+  atZero : Argument
+  lowerIndex : ZeroTest
+  decrement : Nat
+  deriving Lean.ToExpr
+
 structure Program where
   literals : List Arm
   guards : List Test
   shiftGuards : List ShiftTest
   increment : Nat
+  subst : SubstCode
   deriving Lean.ToExpr
 
 -- Keep the renderer in characters so the kernel can check equality with
@@ -118,6 +192,41 @@ def shiftPrefix := chars% "        Var(i) if "
 def shiftResult := chars% " => Some(Term.Var(i + "
 def varPrefix := chars% "        (Var(i), _) => "
 
+def Argument.text : Argument → List Char
+  | .original => chars% "term"
+  | .replacement => chars% "replacement"
+
+def ZeroTest.text : ZeroTest → List Char
+  | .negative => chars% "i < 0"
+  | .positive => chars% "i > 0"
+  | .nonzero => chars% "i != 0"
+
+def rejectPrefix := chars% "        (Var(0), Var(i)) if "
+def headPrefix := chars% "        (Var(0), _) => Some("
+def tailPrefix := chars% "        (Var(i), _) if "
+def tailResult := chars% " => Some(Term.Var(i - "
+
+def SubstCode.render (p : SubstCode) : List Char :=
+  chars% "pub fn substitute(term: Term, replacement: Term) -> Option(Term) {\n" ++
+  chars% "    match (term, replacement) {\n        (True, _) | (False, _) => Some(term)\n" ++
+  rejectPrefix ++ p.rejectReplacement.text ++ chars% " => None\n" ++
+  headPrefix ++ p.atZero.text ++ chars% ")\n" ++
+  tailPrefix ++ p.lowerIndex.text ++ tailResult ++ Nat.toDigits 10 p.decrement ++
+  chars% "))\n        _ => None\n    }\n}\n"
+
+def parseSubst (lines : List String) : Option SubstCode := do
+  let tests := [ZeroTest.negative, .positive, .nonzero]
+  let reject ← tests.find? fun g =>
+    lines.contains (String.ofList (rejectPrefix ++ g.text ++ chars% " => None"))
+  let arg ← [Argument.original, .replacement].find? fun a =>
+    lines.contains (String.ofList (headPrefix ++ a.text ++ [')']))
+  lines.findSome? fun line => do
+    let body ← line.dropPrefix? (String.ofList tailPrefix)
+    let [guard, result] := body.toString.splitOn (String.ofList tailResult) | none
+    let lower ← tests.find? fun g => g.text == guard.toList
+    let amount ← (← result.dropSuffix? "))").toNat?
+    return ⟨reject, arg, lower, amount⟩
+
 def render (p : Program) : String := String.ofList (
   chars% "pub enum Term { True, False, Var(i64) }\n\n#[derive(Eq)]\npub enum Ty { Bool, Empty }\n\n" ++
   chars% "pub fn check_in(ctx: [Ty], term: Term, ty: Ty) -> bool {\n    match (term, ty) {\n" ++
@@ -127,12 +236,13 @@ def render (p : Program) : String := String.ofList (
   chars% "pub fn weaken(term: Term) -> Option(Term) {\n    match term {\n" ++
   chars% "        True | False => Some(term)\n" ++
   shiftPrefix ++ List.intercalate (chars% " && ") (p.shiftGuards.map ShiftTest.text) ++
-  shiftResult ++ Nat.toDigits 10 p.increment ++ chars% "))\n        Var(_) => None\n    }\n}\n")
+  shiftResult ++ Nat.toDigits 10 p.increment ++ chars% "))\n        Var(_) => None\n    }\n}\n\n" ++
+  p.subst.render)
 
 def source : String := include_str "../kernel/typing.jh"
 
--- The elaborator proposes the literal answers, both guard sequences and
--- the decimal constants. The kernel checks the rendering against the file.
+-- The elaborator proposes the guard sequences, literal answers, substitution
+-- operands and decimal constants. The kernel checks the entire rendering.
 def program : Program := by_elab
   let possible : List Arm :=
     [true, false].flatMap fun t =>
@@ -156,7 +266,8 @@ def program : Program := by_elab
     let amount ← (← result.dropSuffix? "))").toNat?
     return (checks, amount)
   let some (checks, amount) := shift? | throwError "unsupported variable shift in kernel/typing.jh"
-  return Lean.toExpr (Program.mk literals guards checks amount)
+  let some subst := parseSubst lines | throwError "unsupported substitution in kernel/typing.jh"
+  return Lean.toExpr (Program.mk literals guards checks amount subst)
 
 set_option maxRecDepth 4096 in
 theorem exact_source : render program = source := by
@@ -167,6 +278,8 @@ theorem exact_source : render program = source := by
     -- once, without the elaborator also reducing the entire rendering.
     let goal ← Lean.Elab.Tactic.getMainGoal
     goal.assign (← Lean.Meta.mkEqRefl (Lean.mkConst ``source))
+
+/-! ## Evaluating the checker -/
 
 -- The possible observations at one signed index. A missing slot traps
 -- only if evaluation actually reaches the subscript.
@@ -199,14 +312,6 @@ def run (p : Program) (Γ : Context) (t : Term) (a : Ty) : Option Bool :=
   | .tru => literal true
   | .fls => literal false
   | .var i => evalGuards (observe Γ i) a p.guards
-
--- Connect structural lookup to the source interpretation for any context.
-theorem Lookup.read (d : Lookup Γ n a) : ∃ h : n < Γ.length, Γ[n] = a := by
-  induction d with
-  | here => exact ⟨Nat.zero_lt_succ _, rfl⟩
-  | there _ ih =>
-    obtain ⟨h, eq⟩ := ih
-    exact ⟨Nat.succ_lt_succ h, eq⟩
 
 theorem Derives.fits (d : Derives Γ t a) (len : Γ.length ≤ maxI64) : Fits t := by
   cases d with
@@ -318,6 +423,8 @@ theorem reject_empty (t : Term) : check t .empty = false :=
 
 theorem assume_empty : checkIn [.empty] (.var 0) .empty = true :=
   (check_iff _ _ _).mpr (.var .here)
+
+/-! ## Evaluating weakening -/
 
 def ShiftTest.eval (i : Int) : ShiftTest → Bool
   | .nonnegative => decide (0 ≤ i)
@@ -442,7 +549,173 @@ theorem check_weaken (Γ : Context) (b : Ty) (t : Term) (a : Ty) (room : Γ.leng
     have s := ((weaken_iff t u).mp h).1
     exact (check_iff _ _ _).mpr (s.reflect ((check_iff _ _ _).mp accept))
 
--- The checker and weakening operation belong to the same Jihoo source.
+/-! ## Evaluating substitution -/
+
+def ZeroTest.eval (i : Int) : ZeroTest → Bool
+  | .negative => !(decide (0 ≤ i))
+  | .positive => !(decide (i ≤ 0))
+  | .nonzero => decide (i ≠ 0)
+
+-- Only the head case inspects the replacement. The variable at zero is
+-- handled before any subtraction, as in the ordered Jihoo match.
+def runSubstitute (p : SubstCode) (t r : Term) : Option (Option Term) :=
+  let lower := fun i =>
+    if p.lowerIndex.eval i then checkedVar (i - Int.ofNat p.decrement) else some none
+  match t with
+  | .tru | .fls => some (some t)
+  | .var (.ofNat 0) =>
+    let arg := match p.atZero with | .original => t | .replacement => r
+    match r with
+    | .var j => some (if p.rejectReplacement.eval j then none else some arg)
+    | .tru | .fls => some (some arg)
+  | .var (.ofNat (n + 1)) => lower (.ofNat (n + 1))
+  | .var (.negSucc k) => lower (.negSucc k)
+
+private theorem minus_one (n : Nat) : Int.ofNat (n + 1) - Int.ofNat 1 = Int.ofNat n := by
+  change Int.subNatNat (n + 1) 1 = _
+  unfold Int.subNatNat
+  rw [Nat.succ_sub_succ_eq_sub, Nat.zero_sub]
+  rfl
+
+theorem substitute_index (n : Nat) (r : Term) (h : n + 1 ≤ maxI64) :
+    runSubstitute program.subst (.var (.ofNat (n + 1))) r = some (some (.var (.ofNat n))) := by
+  change checkedVar (Int.ofNat (n + 1) - Int.ofNat program.subst.decrement) = _
+  have step : program.subst.decrement = 1 := by decide
+  rw [step, minus_one]
+  exact ite_eq_left (Nat.le_of_succ_le h)
+
+theorem substitute_total (t r : Term) (ht : Fits t) :
+    (runSubstitute program.subst t r).isSome := by
+  cases t with
+  | tru | fls => rfl
+  | var i =>
+    cases i with
+    | negSucc _ => rfl
+    | ofNat n =>
+      cases n with
+      | zero => cases r <;> rfl
+      | succ n =>
+        rw [substitute_index n r ht]
+        rfl
+
+def substitute (t r : Term) (ht : Fits t) : Option Term :=
+  (runSubstitute program.subst t r).get (substitute_total t r ht)
+
+theorem evaluates_substitute (t r : Term) (ht : Fits t) :
+    runSubstitute program.subst t r = some (substitute t r ht) :=
+  (Option.some_get (substitute_total t r ht)).symm
+
+theorem substitute_iff (t r u : Term) (ht : Fits t) :
+    substitute t r ht = some u ↔ Subst t r u := by
+  constructor
+  · intro h
+    cases t with
+    | tru =>
+      cases h
+      exact .shifted .tru
+    | fls =>
+      cases h
+      exact .shifted .fls
+    | var i =>
+      cases i with
+      | negSucc _ => cases h
+      | ofNat n =>
+        cases n with
+        | zero =>
+          cases r with
+          | tru | fls => cases h <;> exact .head True.intro
+          | var j =>
+            cases j with
+            | negSucc _ => cases h
+            | ofNat _ => cases h <;> exact .head True.intro
+        | succ n =>
+          have eq := (evaluates_substitute _ r ht).trans (congrArg some h)
+          rw [substitute_index n r ht] at eq
+          cases eq
+          exact .shifted .var
+  · intro s
+    cases s with
+    | head valid =>
+      cases r with
+      | tru | fls => rfl
+      | var j =>
+        cases j with
+        | negSucc _ => cases valid
+        | ofNat _ => rfl
+    | shifted old =>
+      cases old with
+      | tru | fls => rfl
+      | var =>
+        exact Option.some.inj ((evaluates_substitute _ r ht).symm.trans (substitute_index _ r ht))
+
+theorem check_substitute (Γ : Context) (a b : Ty) (t r : Term) (ht : Fits t)
+    (arg : checkIn Γ r a = true) :
+    checkIn (a :: Γ) t b = true ↔
+      ∃ u, substitute t r ht = some u ∧ checkIn Γ u b = true := by
+  have replacement := (check_iff _ _ _).mp arg
+  constructor
+  · intro h
+    obtain ⟨u, s, d⟩ := substitution ((check_iff _ _ _).mp h) replacement
+    exact ⟨u, (substitute_iff _ _ _ ht).mpr s, (check_iff _ _ _).mpr d⟩
+  · rintro ⟨u, h, accept⟩
+    have s := (substitute_iff _ _ _ ht).mp h
+    exact (check_iff _ _ _).mpr (s.reflect replacement ((check_iff _ _ _).mp accept))
+
+theorem substitute_weaken (r : Term) (h : weaken t = some u) :
+    runSubstitute program.subst u r = some (some t) := by
+  obtain ⟨s, fit⟩ := (weaken_iff t u).mp h
+  rw [evaluates_substitute u r fit, (substitute_iff u r t fit).mpr (.shifted s)]
+
+theorem substitute_fits (ht : Fits t) (hr : Fits r) (h : substitute t r ht = some u) : Fits u := by
+  cases (substitute_iff _ _ _ ht).mp h with
+  | head _ => exact hr
+  | shifted s =>
+    cases s with
+    | tru | fls => exact True.intro
+    | var => exact Nat.le_of_succ_le ht
+
+-- BitVec subtraction encodes x - 1 as (2^64 - 1 + x) modulo 2^64.
+-- Prove this single reduction directly to keep the axiom audit empty.
+private theorem cancel_word (m n : Nat) : m + n - m = n := by
+  induction m with
+  | zero => rw [Nat.zero_add, Nat.sub_zero]
+  | succ m ih =>
+    rw [Nat.succ_add, Nat.succ_sub_succ_eq_sub]
+    exact ih
+
+private theorem drop_modulus {m n : Nat} (lt : n < m) : (m + n) % m = n := by
+  cases m with
+  | zero => exact False.elim (Nat.not_lt_zero _ lt)
+  | succ m =>
+    have le : m + 1 ≤ (m + n).succ := Nat.succ_le_succ (Nat.le_add_right _ _)
+    have sub : (m + n).succ - (m + 1) = n := (Nat.succ_sub_succ_eq_sub _ _).trans (cancel_word m n)
+    rw [Nat.succ_add]
+    change (if m + 1 ≤ (m + n).succ then Nat.modCore _ _ else _) = n
+    rw [ite_eq_left le]
+    unfold Nat.modCore
+    rw [dite_eq_left (Nat.zero_lt_succ _), Nat.modCore.go.eq_1, dite_eq_left le]
+    rw [Nat.modCore.go.eq_1, dite_eq_right (Nat.not_le_of_gt (sub.symm ▸ lt))]
+    exact sub
+
+private theorem int64_prev (h : n + 1 ≤ maxI64) :
+    (Int64.ofNat (n + 1) - 1).toInt = Int.ofNat n := by
+  have value : (Int64.ofNat (n + 1) - 1).toBitVec.toNat = n := by
+    change (2 ^ 64 - 1 + ((n + 1) % 2 ^ 64)) % 2 ^ 64 = n
+    rw [word_of_small h, Nat.add_succ, ← Nat.succ_add]
+    exact drop_modulus (Nat.lt_trans (Nat.lt_of_succ_le h) (by decide : maxI64 < 2 ^ 64))
+  have sign : 2 * n < 2 ^ 64 :=
+    Nat.lt_of_le_of_lt (Nat.mul_le_mul_left 2 (Nat.le_of_succ_le h)) (by decide)
+  unfold Int64.toInt BitVec.toInt
+  rw [value, ite_eq_left sign]
+  rfl
+
+theorem substitute_i64 (n : Nat) (r : Term) (h : n + 1 ≤ maxI64) :
+    substitute (.var (.ofNat (n + 1))) r h = some (.var ((Int64.ofNat (n + 1) - 1).toInt)) := by
+  rw [int64_prev h]
+  exact (substitute_iff _ _ _ _).mpr (.shifted .var)
+
+/-! ## Combined result and axiom audit -/
+
 theorem verified :
     render program = source ∧
     (∀ Γ t a, run program Γ t a = some (checkIn Γ t a) ∧
@@ -452,9 +725,19 @@ theorem verified :
     (∀ t u, weaken t = some u ↔ Shift t u ∧ Fits u) ∧
     (∀ n, n < maxI64 → weaken (.var (.ofNat n)) = some (.var ((Int64.ofNat n + 1).toInt))) ∧
     (∀ Γ b t a, Γ.length < maxI64 → (checkIn Γ t a = true ↔
-      ∃ u, weaken t = some u ∧ checkIn (b :: Γ) u a = true)) :=
+      ∃ u, weaken t = some u ∧ checkIn (b :: Γ) u a = true)) ∧
+    (∀ t r ht, runSubstitute program.subst t r = some (substitute t r ht)) ∧
+    (∀ t r u ht, substitute t r ht = some u ↔ Subst t r u) ∧
+    (∀ t r u ht, Fits r → substitute t r ht = some u → Fits u) ∧
+    (∀ n r (h : n + 1 ≤ maxI64), substitute (.var (.ofNat (n + 1))) r h =
+      some (.var ((Int64.ofNat (n + 1) - 1).toInt))) ∧
+    (∀ Γ a b t r ht, checkIn Γ r a = true → (checkIn (a :: Γ) t b = true ↔
+      ∃ u, substitute t r ht = some u ∧ checkIn Γ u b = true)) ∧
+    (∀ t u r, weaken t = some u → runSubstitute program.subst u r = some (some t)) :=
   ⟨exact_source, fun Γ t a => ⟨evaluates Γ t a, check_iff Γ t a⟩, closed_iff,
-   evaluates_weaken, weaken_iff, weaken_i64, check_weaken⟩
+   evaluates_weaken, weaken_iff, weaken_i64, check_weaken, evaluates_substitute,
+   substitute_iff, fun _ _ _ => substitute_fits, substitute_i64, check_substitute,
+   fun _ _ => substitute_weaken⟩
 
 -- Audit transitive dependencies, including any future helper lemmas.
 open Lean in
@@ -462,7 +745,9 @@ run_cmd do
   for name in [``exact_source, ``total, ``no_empty, ``sound, ``complete, ``check_iff,
                ``variable_iff, ``closed_iff, ``reject_empty, ``assume_empty,
                ``weakening, ``index_limits, ``weaken_total, ``weaken_index,
-               ``weaken_i64, ``weaken_iff, ``check_weaken, ``verified] do
+               ``weaken_i64, ``weaken_iff, ``check_weaken, ``substitution,
+               ``substitute_index, ``substitute_total, ``substitute_iff, ``substitute_fits,
+               ``substitute_i64, ``check_substitute, ``substitute_weaken, ``verified] do
     let axioms ← collectAxioms name
     for ax in axioms do
       if ax == ``sorryAx then throwError m!"{name} has an incomplete proof"

@@ -1,11 +1,12 @@
 # jihoo3 roadmap
 
-**Now** · The [checker](kernel/typing.jh) handles Boolean literals and
-variables. The [Lean proof](proofs/Typing.lean) also covers weakening by
-one assumption. Run [`./verify`](verify) from the repository root.
+**Now** · The [kernel](kernel/typing.jh) checks Boolean literals and
+variables, weakens terms and substitutes for the first assumption. Run
+[`./verify`](verify) to check the [proofs](proofs/Typing.lean) and
+[native cases](tests/kernel.jh).
 
-**Next** · Consider substituting one term for the first assumption. The
-current language has no binders, reduction or conversion.
+**Next** · Consider substitution under one more assumption. There are no
+binders, reduction rules or conversion checks yet.
 
 ## First milestone — closed terms
 
@@ -63,19 +64,42 @@ extended length fits in `i64`, the public shift succeeds on every accepted
 term and preserves its type. Conversely, a shifted term can only pass
 a type check that the original term also passed.
 
-`Kernel.verified` connects all three operations to the entire Jihoo
+## Fourth milestone — substitution at index zero
+
+`typing.substitute(term, replacement)` removes the first assumption.
+Check the replacement at the removed type in the smaller context first.
+For example, `True` has type `Bool` in `[Empty]`, so it can discharge
+the first assumption of `[Bool, Empty]`.
+
+| Body in `[Bool, Empty]` | Result in `[Empty]` | Type before and after |
+| --- | --- | --- |
+| `Var(0)` | `True` | `Bool` |
+| `Var(1)` | `Var(0)` | `Empty` |
+| `False` | `False` | `Bool` |
+
+The premise matters. `Var(0)` has type `Empty` in `[Empty]`. Replacing it
+with `True` still returns `Some(True)`, but `check(True, Empty)` rejects
+the result. Substitution alone cannot check the replacement's type.
+
+`Kernel.substitution` proves preservation using the existing typing
+rules. `Kernel.check_substitute` relates the two checking decisions in
+both directions. `Kernel.substitute_weaken` shows that substituting
+after a successful shift recovers the original term for any replacement.
+
+`Kernel.verified` connects all four operations to the entire Jihoo
 source. The [kernel workflow](.github/workflows/kernel.yml) exercises
-both arithmetic modes and checks that six deliberate errors break the
-proofs. See [FVDD](FVDD.md) for the precise claims, trusted assumptions
-and feedback time.
+both arithmetic modes and checks that ten deliberate errors break the
+proofs. See [FVDD](FVDD.md#substitution-at-index-zero) for the exact
+claim, malformed inputs, trusted assumptions and feedback time.
 
-## Next experiment — substitution at index zero
+## Next experiment — substitution under one assumption
 
-Given a term of type `A` in Γ, replace `Var(0)` in a term checked in
-`A :: Γ` and decrement the remaining variable indices. Show that the
-result has the original type in Γ. First specify how to handle malformed
-indices and which assumptions are needed. Recheck weakening and the
-earlier judgments before adding a binder.
+Consider removing `A` from `B :: A :: Γ` while keeping `B` at index zero.
+A replacement from Γ must be weakened before insertion in `B :: Γ`.
+For example, take `A = Empty`, `B = Bool` and Γ = `[Empty]`. To replace
+`Var(1)` with Γ's `Var(0)`, shift the replacement to `Var(1)` in
+`[Bool, Empty]`. Inserting it unchanged would capture it at `Bool`.
+Prove that this step preserves typing before introducing a binder.
 
 ## Later questions
 

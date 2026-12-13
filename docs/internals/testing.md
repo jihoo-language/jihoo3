@@ -66,10 +66,10 @@ exact commands to reproduce locally.
 
 The [kernel workflow](../../.github/workflows/kernel.yml) runs
 [`./verify`](../../verify) with the pinned Lean toolchain and repeats the
-native cases with `--release`. It checks that wrong literal decisions,
-invalid lookups, a missing index shift and an overflowing shift break
-the corresponding proofs. See [FVDD](../../FVDD.md#how-to-test-the-proofs)
-for the expected failures.
+native cases with `--release`. Ten deliberate edits exercise the checker,
+weakening and substitution. Each must compile, fail its native case,
+pass source equality and break the expected proof. See
+[FVDD](../../FVDD.md#how-to-test-the-proofs) for the edits and failures.
 
 ## Explicit validation before a push
 

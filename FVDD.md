@@ -81,6 +81,49 @@ output fits in `i64`. Negative indices and `2^63 - 1` return `None`.
 Shifting `2^63 - 2` yields `2^63 - 1`. That index fits in `i64` but
 cannot name a slot in a representable slice.
 
+## Substitution at index zero
+
+To discharge the first assumption of `A :: Γ`, supply a replacement `r`
+of type `A` in Γ. The [Jihoo function](kernel/typing.jh) takes just the
+body `t` and `r`. The caller checks the replacement's type with `check_in`.
+[The worked example](ROADMAP.md#fourth-milestone--substitution-at-index-zero)
+shows why this premise matters.
+
+The independent relation `Subst(t, r, u)` has two rules.
+
+- At `Var(0)` the result is `r`, provided any variable index in `r` is
+  nonnegative.
+- If `Shift(u, t)` holds, substituting into `t` gives `u`. This keeps
+  literals unchanged and takes `Var(n + 1)` to `Var(n)` for natural `n`.
+
+A negative body index returns `None`. A negative replacement index causes
+failure only when the body uses it. Scope is a separate question. For
+example, replacing `Var(0)` with `Var(3)` returns `Some(Var(3))` even
+when the smaller context is empty.
+
+`Kernel.substitution` transports the typing derivation. At index zero it
+uses the derivation of `r`. At a higher index it removes one `Lookup.there`
+step. `Kernel.check_substitute` transfers the result to the source.
+`Fits(t)` means any index in `t` fits in `i64`, which holds for all
+Jihoo terms by construction.
+
+```text
+For every t satisfying Fits(t), if check_in(Γ, r, A) = true,
+    check_in(A :: Γ, t, B) = true
+      ↔  there is a u with substitute(t, r) = Some(u)
+         and check_in(Γ, u, B) = true.
+```
+
+The forward implication includes successful substitution. The converse
+uses `Kernel.Derives.unique` at index zero. If `r` has both type `A` and
+type `B` in Γ, the two types coincide in this fragment. Revisit that
+argument when adding typing rules.
+
+`Kernel.substitute_iff` characterizes successes by `Subst`, including on
+unchecked input. `Kernel.substitute_weaken` proves that whenever
+`weaken(t) = Some(u)`, substituting into `u` returns `Some(t)` for
+every replacement. The shifted term cannot refer to the new assumption.
+
 ## Which code did we verify?
 
 1. The [native caller](tests/kernel.jh) imports [`kernel.typing`](kernel/typing.jh)
@@ -89,10 +132,10 @@ cannot name a slot in a representable slice.
    imports. Additional Jihoo files under `kernel/` fail verification until
    coverage is extended.
 2. Lean's `include_str` reads the Jihoo file on every run. An elaborator
-   proposes a `Program` with ordered literal arms, the two sequences of
-   variable tests and the shift increment. It reads the literal answers,
-   the order of the tests and the decimal constants independently of
-   `Derives` and `Shift`.
+   proposes a `Program` with the literal arms, ordered guards and shift
+   increment. For substitution it reads both comparisons with zero, the
+   argument returned at index zero and the decrement. It uses none of
+   `Derives`, `Shift` or `Subst` to select these values.
 3. `Kernel.exact_source` proves by reflexivity that rendering the program
    reproduces the entire source string. The renderer includes the enum
    declarations, derived equality, signatures, matches and empty-context
@@ -111,32 +154,40 @@ cannot name a slot in a representable slice.
    `Kernel.weaken_index` shows that the increment is exactly one and
    `Kernel.weaken_i64` connects successful variable shifts to addition
    on Lean's signed 64-bit integers.
-6. `Kernel.verified` combines source equality, evaluation, typing and
-   weakening in one theorem. The native cases also exercise both `i64`
-   boundaries, a free variable and a context whose first type changes.
+6. `Kernel.runSubstitute` interprets the ordered match. `Kernel.substitute_total`
+   excludes arithmetic failure on representable bodies. For positive
+   indices, `Kernel.substitute_index` proves the result is the predecessor
+   and `Kernel.substitute_i64` relates it to signed 64-bit subtraction.
+   `Kernel.substitute_fits` shows the result fits if both inputs fit.
+7. `Kernel.verified` combines source equality, evaluation, typing,
+   weakening and substitution in one theorem. The native cases exercise
+   both `i64` boundaries, free variables and open replacements.
 
 The supported syntax is deliberately small. Literal arms can change order
 and result. The variable arm accepts conjunctions of `i >= 0`, `i < ctx.len`
 and `ctx[i] == ty`. The shift supports `i >= 0` and `i < N` guards
-with a decimal bound and a decimal increment. A comment or spacing
-change outside the renderer fails the source equality. Extend syntax
-and interpretation together when a rule needs more expressive code.
+with a decimal bound and a decimal increment. Substitution supports
+`i < 0`, `i > 0` and `i != 0` comparisons, either argument as the head
+result and a decimal decrement. Changes outside the renderer, including
+comments or extra spaces, fail source equality. Extend syntax and
+interpretation together when a rule needs more expressive code.
 
 ## Trusted assumptions
 
 The proof relies on Lean's kernel and the source text supplied by
-`include_str`. The source interpretation assumes Jihoo's constructor
-matching, `Option` constructors, derived equality on `Ty`, decimal literals,
-signed comparisons, addition, zero-based indexing and [short-circuit
-evaluation](docs/language/syntax.md) have the meanings used in the model.
-A valid slice corresponds to a list in the same order, with a nonnegative
-length representable as `i64`. The caller supplies the extended slice.
+`include_str`. The source interpretation assumes Jihoo's ordered pattern
+matching and guards, `Option` constructors, derived equality on `Ty`,
+decimal literals, signed comparisons, addition, subtraction, zero-based
+indexing and [short-circuit evaluation](docs/language/syntax.md) have
+the meanings used in the model. A valid slice corresponds to a list in
+the same order, with a nonnegative length representable as `i64`.
+The caller supplies the context slices.
 
-The source model uses mathematical integers and checks the sum against the
-signed 64-bit range. `Kernel.index_limits` identifies both endpoints with
-Lean's `Int64` limits. Since the executed addition stays in range, the
-[checked and release modes](docs/language/from-rust.md#integers) agree on
-this operation.
+The source model uses mathematical integers and checks arithmetic results
+against the signed 64-bit range. `Kernel.index_limits` identifies both
+endpoints with Lean's `Int64` limits. Since executed additions and
+subtractions stay in range, the [checked and release modes](docs/language/from-rust.md#integers)
+agree on these operations.
 
 The driver relies on the file system and the compiler's report of module
 resolution. Compilation, runtime behavior and hardware remain trusted for
@@ -167,23 +218,27 @@ out/dev-jihoo run --no-cache -I . tests/kernel.jh
 | Delete ` && i < ctx.len` | Index out of bounds | `Kernel.total` |
 | Replace `i + 1` with `i + 0` | Variable resolves to the new assumption | `Kernel.weaken_index` |
 | Delete ` && i < 9223372036854775807` | Integer overflow | `Kernel.weaken_total` |
+| Return `Some(term)` instead of `Some(replacement)` | Replacement ignored | `Kernel.substitute_iff` |
+| Replace `if i < 0` with `if i != 0` | Valid open replacement rejected | `Kernel.substitute_iff` |
+| Replace `i - 1` with `i - 0` | Substitution fails to undo weakening | `Kernel.substitute_index` |
+| Replace `if i > 0` with `if i != 0` | Integer overflow at the minimum index | `Kernel.substitute_total` |
 
 For each edit `Kernel.exact_source` must still pass. A compilation failure
 or a failed example alone leaves the experiment incomplete. Restore the
 source before the next edit and run `./verify` again at the end. The
-[kernel workflow](.github/workflows/kernel.yml) checks all six failures
+[kernel workflow](.github/workflows/kernel.yml) checks all ten failures
 on pull requests and pushes to `main`. It also runs the unmodified native
 cases with `--release`.
 
 ## Feedback time
 
 On x86_64 Linux with Python 3.15.2, Lean 4.36.0 and Jihoo 0.1.0-dev, one
-clean checkout took **6.28 s** including the compiler build. Lean was
-already installed. With the compiler ready, five edits took a median
-of **0.86 s** from saving the file through `./verify`, including native
-execution. Each edit swapped the order of `i >= 0` and
-`i < 9223372036854775807` in `weaken`, changing the source while
-preserving the decisions. These are observations on one machine.
+clean checkout took **6.33 s** including the compiler build. Lean was
+already installed. With the compiler ready, changing `i - 1` to `i - 0`
+in `substitute` took a median **0.92 s** to fail `Kernel.substitute_index`.
+Restoring `i - 1` took **0.99 s** to pass the proofs and native cases.
+Both medians cover five edit and repair cycles on one machine, timed
+from saving the file until `./verify` exited.
 
 ## Extending the kernel
 

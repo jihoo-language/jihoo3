@@ -36,6 +36,68 @@ fn test_weaken() {
     assert(typing.weaken(typing.Term.Var(last)).is_none(), "shifted i64 maximum")
 }
 
+fn test_substitute() {
+    let bool_ty = typing.Ty.Bool
+    let empty = typing.Ty.Empty
+    let head = typing.Term.Var(0)
+    let negative = typing.Term.Var(-1)
+
+    let Some(literal) = typing.substitute(head, typing.Term.True) else { panic("lost the head") }
+    let typing.Term.True = literal else { panic("ignored the replacement") }
+    assert(typing.check(literal, bool_ty), "lost the replacement type")
+    // A replacement of the wrong type cannot discharge an Empty assumption.
+    assert(typing.check_in([empty], head, empty), "missing assumption")
+    assert(!typing.check(literal, empty), "accepted the wrong replacement type")
+
+    let ctx = [bool_ty, empty]
+    let extended = [empty, bool_ty, empty]
+    let replacement = typing.Term.Var(1)
+    assert(typing.check_in(ctx, replacement, empty), "ill-typed test replacement")
+    let Some(open_term) = typing.substitute(head, replacement) else { panic("lost open term") }
+    assert(typing.check_in(ctx, open_term, empty), "changed a replacement variable")
+
+    // The replacement's Var(0) already refers to the smaller context.
+    let Some(typing.Term.Var(0)) = typing.substitute(head, head) else {
+        panic("changed the replacement index")
+    }
+    let Some(free) = typing.substitute(typing.Term.Var(1), typing.Term.True) else {
+        panic("lost a free variable during substitution")
+    }
+    assert(!typing.check(free, bool_ty), "substitution captured a free variable")
+
+    for i in 0..ctx.len {
+        let Some(body) = typing.weaken(typing.Term.Var(i)) else { panic("failed to weaken") }
+        let Some(u) = typing.substitute(body, replacement) else { panic("lost a tail variable") }
+        let typing.Term.Var(j) = u else { panic("changed a tail variable") }
+        assert(j == i, "substitution did not undo weakening")
+        for a in [bool_ty, empty] {
+            assert(
+                typing.check_in(extended, body, a) == typing.check_in(ctx, u, a),
+                "substitution changed a typing decision"
+            )
+        }
+    }
+
+    let Some(typing.Term.True) = typing.substitute(typing.Term.True, negative) else {
+        panic("lost True")
+    }
+    let Some(typing.Term.False) = typing.substitute(typing.Term.False, head) else {
+        panic("lost False")
+    }
+    let Some(typing.Term.Var(0)) = typing.substitute(typing.Term.Var(1), negative) else {
+        panic("inspected an unused replacement")
+    }
+    assert(typing.substitute(head, negative).is_none(), "inserted a negative index")
+    let min = typing.Term.Var(-9223372036854775808)
+    assert(typing.substitute(min, head).is_none(), "decremented i64 minimum")
+    assert(typing.substitute(negative, head).is_none(), "accepted a negative body")
+    let max = typing.Term.Var(9223372036854775807)
+    let Some(typing.Term.Var(last)) = typing.substitute(max, head) else {
+        panic("lost i64 maximum")
+    }
+    assert(last == 9223372036854775806, "wrong predecessor of i64 maximum")
+}
+
 fn main() {
     let bool_ty = typing.Ty.Bool
     let empty = typing.Ty.Empty
@@ -77,5 +139,6 @@ fn main() {
         "accepted i64 maximum"
     )
     test_weaken()
+    test_substitute()
     println("Kernel cases passed")
 }

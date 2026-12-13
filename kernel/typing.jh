@@ -24,3 +24,13 @@ pub fn weaken(term: Term) -> Option(Term) {
         Var(_) => None
     }
 }
+
+pub fn substitute(term: Term, replacement: Term) -> Option(Term) {
+    match (term, replacement) {
+        (True, _) | (False, _) => Some(term)
+        (Var(0), Var(i)) if i < 0 => None
+        (Var(0), _) => Some(replacement)
+        (Var(i), _) if i > 0 => Some(Term.Var(i - 1))
+        _ => None
+    }
+}

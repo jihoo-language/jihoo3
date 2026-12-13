@@ -16,10 +16,16 @@ each variable one position to the right and leaves literals unchanged.
 For example, `Var(0)` in `[Empty]` becomes `Var(1)` in `[Bool, Empty]`.
 The function returns `None` for negative indices and the largest `i64`.
 
-The [Lean proof](proofs/Typing.lean) covers the checker and this shift
-at the source level. It proves that extending a context preserves typing
-when its new length fits in `i64`. Binders and dependent types are future
-work.
+To remove the first assumption, `typing.substitute(term, replacement)`
+replaces `Var(0)`, shifts higher indices down one and keeps literals.
+For example, using `True` to discharge `Bool` in `[Bool, Empty]` turns
+`Var(0)` into `True` and `Var(1)` into `Var(0)` in `[Empty]`.
+
+The [Lean proof](proofs/Typing.lean) covers all four functions at the
+source level. Weakening preserves typing when the extended context fits
+in `i64`. Substitution preserves typing when the replacement checks at
+the removed type in the smaller context. Call `check_in` to check that
+premise. Binders and dependent types are future work.
 
 [Roadmap](ROADMAP.md) · [Formal verification-driven development](FVDD.md) ·
 [Compiler documentation](docs/README.md) · [Contributor guide](AGENTS.md)

@@ -58,3 +58,7 @@ jobs:
           check_mutation 's/ && i < ctx\.len//' 'index out of bounds' total
           check_mutation 's/Var(i + 1)/Var(i + 0)/' 'weakening changed the binding' weaken_index
           check_mutation 's/ && i < 9223372036854775807//' 'integer overflow' weaken_total
+          check_mutation 's/Some(replacement)/Some(term)/' 'ignored the replacement' substitute_iff
+          check_mutation 's/if i < 0/if i != 0/' 'lost open term' substitute_iff
+          check_mutation 's/i - 1/i - 0/' 'substitution did not undo weakening' substitute_index
+          check_mutation 's/if i > 0/if i != 0/' 'integer overflow' substitute_total

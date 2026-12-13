@@ -3,9 +3,10 @@
 Read the [current milestone](ROADMAP.md) before planning kernel work.
 The kernel checks Boolean literals and variables. Keep the closed checker
 as the empty-context case. An open context may assume `Empty`. Prepending
-a type shifts old variables by one. Recheck weakening when changing term
-syntax or indexing. Keep ordinary compiler changes separate from new proof
-rules.
+a type shifts old variables by one. Substitution removes the first
+assumption and takes a replacement from the smaller context. Recheck
+both operations when changing term syntax or indexing. Keep ordinary
+compiler changes separate from new proof rules.
 
 ## When changing the kernel
 
