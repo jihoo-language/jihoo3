@@ -811,6 +811,8 @@ impl Emitter {
                 if stride == 1 {
                     c.get(ptr)
                     c.get(value)
+                    // Even a one-byte aggregate travels by address. Fill needs its byte.
+                    if !scalar(self.p.types, e) { c.memory(0x2d, 0, 0) }
                     c.i32_const(n as i32)
                     c.fill()
                     return

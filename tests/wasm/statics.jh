@@ -6,7 +6,23 @@ static EMPTY: [i64; 1024] = zeroed([i64; 1024])
 static NEGATIVE: f64 = -0.0
 static SUFFIX: str = "after"
 
+enum Flag { Off, On }
+struct Byte { value: u8 }
+
+fn check_repeat(flag: Flag, byte: u8) {
+    let tags = [flag; 8]
+    let records = [Byte { value: byte }; 8]
+    let bytes = [byte; 8]
+    for i in 0..tags.len {
+        assert(tags[i] as u8 == flag as u8, "repeated enum tag")
+        assert(records[i].value == byte, "repeated one-byte record")
+        assert(bytes[i] == byte, "repeated scalar byte")
+    }
+}
+
 fn main() {
+    check_repeat(Flag.Off, 0)
+    check_repeat(Flag.On, 255)
     unsafe {
         assert(SPACE[0] == 0 && SPACE[67108880] == 0, "zero-filled range")
         SPACE[0] = 1
