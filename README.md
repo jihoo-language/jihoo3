@@ -4,10 +4,16 @@ jihoo3 pairs a self-hosted Jihoo compiler with a small type theory kernel.
 Each new judgment comes with a machine-checked proof about the Jihoo
 implementation.
 
-The first [checker](kernel/typing.jh) decides whether `true` or `false`
-has type `Bool` or `Empty`. Both terms have type `Bool`. Neither has type
-`Empty`. The [Lean proof](proofs/Typing.lean) covers every input in this
-closed fragment. Variables, binders and dependent types are future work.
+The [checker](kernel/typing.jh) handles Boolean literals and variables.
+`typing.check_in(ctx, term, ty)` checks a term against a list of assumptions.
+In `[Empty, Bool]`, `Var(0)` has type `Empty` and `Var(1)` has type `Bool`.
+Both literals always have type `Bool`. Negative and out-of-range indices
+are rejected.
+
+`typing.check(term, ty)` uses the empty context, where no term has type
+`Empty`. The [Lean proof](proofs/Typing.lean) covers both entry points
+for all their inputs in the source model. Binders and dependent types are
+future work.
 
 [Roadmap](ROADMAP.md) · [Formal verification-driven development](FVDD.md) ·
 [Compiler documentation](docs/README.md) · [Contributor guide](AGENTS.md)
@@ -23,7 +29,7 @@ the following command from the repository root.
 ```
 
 It prepares the compiler, checks which source the [caller](tests/kernel.jh)
-loads, runs the proof and executes all four cases. See the [FVDD guide](FVDD.md)
+loads, runs the proof and executes the native cases. See the [FVDD guide](FVDD.md)
 for setup, the exact theorem and the limits of the proof.
 
 ## Run a program

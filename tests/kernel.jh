@@ -1,8 +1,44 @@
 import kernel.typing
 
 fn main() {
-    println(typing.check(typing.Term.True, typing.Ty.Bool))
-    println(typing.check(typing.Term.False, typing.Ty.Bool))
-    println(typing.check(typing.Term.True, typing.Ty.Empty))
-    println(typing.check(typing.Term.False, typing.Ty.Empty))
+    let bool_ty = typing.Ty.Bool
+    let empty = typing.Ty.Empty
+    let first = typing.Term.Var(0)
+    let second = typing.Term.Var(1)
+
+    assert(typing.check(typing.Term.True, bool_ty), "rejected True at Bool")
+    assert(typing.check(typing.Term.False, bool_ty), "rejected False at Bool")
+    assert(!typing.check(typing.Term.True, empty), "accepted True at Empty")
+    assert(!typing.check(typing.Term.False, empty), "accepted False at Empty")
+    assert(!typing.check(first, bool_ty), "accepted a free variable at Bool")
+    assert(!typing.check(first, empty), "accepted a free variable at Empty")
+
+    let ctx = [empty, bool_ty]
+    assert(typing.check_in(ctx, typing.Term.True, bool_ty), "lost True in context")
+    assert(!typing.check_in(ctx, typing.Term.False, empty), "context changed the type of False")
+    assert(typing.check_in([empty], first, empty), "lost the Empty assumption")
+    assert(typing.check_in(ctx, first, empty), "missed the first assumption")
+    assert(!typing.check_in(ctx, first, bool_ty), "accepted Var(0) at Bool in [Empty, Bool]")
+    assert(typing.check_in(ctx, second, bool_ty), "missed the second assumption")
+    assert(!typing.check_in(ctx, second, empty), "accepted Var(1) at Empty in [Empty, Bool]")
+
+    let repeated = [bool_ty; 8]
+    for i in 0..repeated.len {
+        assert(
+            typing.check_in(repeated, typing.Term.Var(i), bool_ty),
+            "missed a repeated assumption"
+        )
+    }
+
+    assert(!typing.check_in(ctx, typing.Term.Var(-1), empty), "accepted a negative index")
+    assert(!typing.check_in(ctx, typing.Term.Var(2), bool_ty), "accepted the slice length")
+    assert(
+        !typing.check_in(ctx, typing.Term.Var(-9223372036854775808), bool_ty),
+        "accepted i64 minimum"
+    )
+    assert(
+        !typing.check_in(ctx, typing.Term.Var(9223372036854775807), empty),
+        "accepted i64 maximum"
+    )
+    println("Kernel cases passed")
 }

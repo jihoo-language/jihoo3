@@ -66,8 +66,9 @@ exact commands to reproduce locally.
 
 The [kernel workflow](../../.github/workflows/kernel.yml) runs
 [`./verify`](../../verify) with the pinned Lean toolchain. It also
-requires a deliberately wrong decision to break the soundness proof.
-See [FVDD](../../FVDD.md) for how to reproduce both checks.
+checks that changing a literal decision, dropping the variable type
+comparison or removing the upper bound breaks the corresponding proof.
+See [FVDD](../../FVDD.md#how-to-test-the-proofs) for the expected failures.
 
 ## Explicit validation before a push
 

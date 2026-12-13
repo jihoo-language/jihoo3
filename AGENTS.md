@@ -1,8 +1,9 @@
 # Working in jihoo3
 
 Read the [current milestone](ROADMAP.md) before planning kernel work.
-The closed kernel accepts Boolean literals at `Bool` and rejects them at
-`Empty`. Keep ordinary compiler changes separate from new proof rules.
+The kernel checks Boolean literals and variables. Keep the closed checker
+as the empty-context case. An open context may assume `Empty`. Keep
+ordinary compiler changes separate from new proof rules.
 
 ## When changing the kernel
 
@@ -24,7 +25,7 @@ independent of the proof tools.
 - Include the rule, machine-checked proof, positive and negative cases,
   and a repeatable verification command in the same change. Recheck
   earlier results. When wiring up a new proof path, [show that a wrong
-  decision breaks the proof](FVDD.md#how-to-test-the-first-proof) with
+  decision breaks the proof](FVDD.md#how-to-test-the-proofs) with
   the specification fixed. Record the time to recheck after an edit.
 - If a proof is missing or a trusted assumption changes, report precisely
   what remains open. Resolve it or reduce the scope before starting

@@ -1,11 +1,18 @@
-pub enum Term { True, False }
+pub enum Term { True, False, Var(i64) }
+
+#[derive(Eq)]
 pub enum Ty { Bool, Empty }
 
-pub fn check(term: Term, ty: Ty) -> bool {
+pub fn check_in(ctx: [Ty], term: Term, ty: Ty) -> bool {
     match (term, ty) {
         (True, Bool) => true
         (False, Bool) => true
         (True, Empty) => false
         (False, Empty) => false
+        (Var(i), _) => i >= 0 && i < ctx.len && ctx[i] == ty
     }
+}
+
+pub fn check(term: Term, ty: Ty) -> bool {
+    check_in([], term, ty)
 }

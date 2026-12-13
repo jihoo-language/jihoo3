@@ -27,19 +27,30 @@ jobs:
           echo "$RUNNER_TEMP/${archive%.tar.zst}/bin" >> "$GITHUB_PATH"
       - name: Check the Jihoo implementation, proofs and native cases
         run: ./verify
-      - name: Confirm that accepting true at Empty breaks soundness
+      - name: Check that wrong decisions and unsafe indexing break the proofs
+        shell: bash
         run: |
           cp kernel/typing.jh "$RUNNER_TEMP/typing.jh"
           trap 'cp "$RUNNER_TEMP/typing.jh" kernel/typing.jh' EXIT
-          sed -i 's/(True, Empty) => false/(True, Empty) => true/' kernel/typing.jh
-          out/dev-jihoo run --no-cache -I . tests/kernel.jh > "$RUNNER_TEMP/cases"
-          printf 'true\ntrue\ntrue\nfalse\n' | diff -u - "$RUNNER_TEMP/cases"
-          if ./verify --proof-only > "$RUNNER_TEMP/negative.log" 2>&1; then
-            echo 'An unsound checker passed verification'
-            exit 1
-          fi
-          cat "$RUNNER_TEMP/negative.log"
-          grep -Fq 'Kernel.exact_source checked with axioms' "$RUNNER_TEMP/negative.log"
-          grep -Fq 'Kernel.total checked with axioms' "$RUNNER_TEMP/negative.log"
-          grep -Fxq 'case empty.tru' "$RUNNER_TEMP/negative.log"
-          grep -Fq 'Kernel.sound has an incomplete proof' "$RUNNER_TEMP/negative.log"
+          check_mutation() {
+            local edit=$1 failure=$2 theorem=$3
+            local log="$RUNNER_TEMP/negative.log"
+            sed "$edit" "$RUNNER_TEMP/typing.jh" > kernel/typing.jh
+            if out/dev-jihoo run --no-cache -I . tests/kernel.jh > "$log" 2>&1; then
+              echo "Native cases missed $edit"
+              exit 1
+            fi
+            cat "$log"
+            grep -Fxq "panic: $failure" "$log"
+            if ./verify --proof-only > "$log" 2>&1; then
+              echo "Proofs missed $edit"
+              exit 1
+            fi
+            cat "$log"
+            grep -Fxq 'Kernel.exact_source checked with axioms []' "$log"
+            grep -Fq "Kernel.$theorem has an incomplete proof" "$log"
+          }
+          check_mutation 's/(True, Empty) => false/(True, Empty) => true/' 'accepted True at Empty' sound
+          check_mutation 's/(False, Bool) => true/(False, Bool) => false/' 'rejected False at Bool' complete
+          check_mutation 's/ && ctx\[i\] == ty//' 'accepted Var(0) at Bool in [Empty, Bool]' sound
+          check_mutation 's/ && i < ctx\.len//' 'index out of bounds' total

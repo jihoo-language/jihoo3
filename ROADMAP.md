@@ -1,55 +1,63 @@
 # jihoo3 roadmap
 
-**Now** · The [closed checker](kernel/typing.jh) and its
-[Lean proof](proofs/Typing.lean) cover a single typing judgment.
-Run [`./verify`](verify) from the repository root to reproduce the result.
+**Now** · The [checker](kernel/typing.jh) decides a single typing judgment
+for Boolean literals and variables. Its [Lean proof](proofs/Typing.lean)
+covers all contexts in the source model. Run [`./verify`](verify) from
+the repository root to reproduce the result.
 
-**Next** · Consider one variable rule. Keep the closed result available
-as the empty-context case. The kernel has no variables or binders yet.
+**Next** · Consider weakening by one assumption. Keep binders, reduction
+and conversion out of the next step.
 
-## First milestone — one judgment
+## First milestone — closed terms
 
-The language has two closed terms and two types. The independent
-`Derives` relation has one introduction rule for each Boolean literal.
-There is no reduction or conversion.
+`typing.check(term, ty)` checks a term with no assumptions. The original
+four decisions remain covered by the proof and the [native cases](tests/kernel.jh).
 
-| Term | Requested type | `typing.check` |
+| Term | Requested type | Decision |
 | --- | --- | --- |
-| `true` | `Bool` | Accept |
-| `false` | `Bool` | Accept |
-| `true` | `Empty` | Reject |
-| `false` | `Empty` | Reject |
+| `True` | `Bool` | Accept |
+| `False` | `Bool` | Accept |
+| `True` | `Empty` | Reject |
+| `False` | `Empty` | Reject |
 
-The first milestone is complete at the source level.
+`Kernel.closed_iff` recovers this result as the empty-context case of
+the general theorem. `Kernel.no_empty` and `Kernel.reject_empty` still
+exclude every term at `Empty` in the empty context, even after adding
+variables to the syntax.
 
-- `Kernel.verified` links the complete Jihoo file to an ordered match,
-  proves that evaluation returns a result for every input and relates
-  acceptance to derivability in both directions.
-- `Kernel.no_empty` excludes every closed derivation at `Empty`.
-  `Kernel.reject_empty` transfers that result to the checker.
-- The [native caller](tests/kernel.jh) exercises all four inputs. The
-  [kernel workflow](.github/workflows/kernel.yml) also changes the
-  decision on `true` at `Empty` and requires the proof to fail with
-  the example checks disabled.
+## Second milestone — variables
 
-See [FVDD](FVDD.md) for the source interpretation, trusted assumptions,
-measured feedback time and procedure for extending the result.
+`typing.check_in(ctx, term, ty)` checks a term in a context. Position zero
+is the first assumption. The independent `Lookup` relation describes
+the first position and how to step past one assumption.
 
-## Second milestone — one new rule
+| Context | Term | Requested type | Decision |
+| --- | --- | --- | --- |
+| `[]` | `Var(0)` | `Empty` | Reject |
+| `[Empty]` | `Var(0)` | `Empty` | Accept |
+| `[Empty, Bool]` | `Var(0)` | `Bool` | Reject |
+| `[Empty, Bool]` | `Var(1)` | `Bool` | Accept |
+| `[Empty, Bool]` | `Var(-1)` or `Var(2)` | Either | Reject |
 
-A useful next experiment is to add variables. Let a context list the
-types of available variables. A variable is well typed exactly when its
-index selects the requested type in that context. An out-of-range index
-must fail.
+`Kernel.variable_iff` characterizes variable acceptance by a nonnegative
+index, a strict upper bound and the requested type at that position.
+`Kernel.assume_empty` shows why the first milestone's exclusion of `Empty`
+requires a closed context.
 
-This changes what we can claim about `Empty`. A variable can have type
-`Empty` if the context assumes it. The original result must still hold
-in the empty context. Generalize the checker theorem to contexts, recover
-the first result and test both cases. Review the proof changes and the
-time it took to check them before adding a binder.
+`Kernel.verified` ties the whole Jihoo source to an evaluation that always
+returns a Boolean and accepts exactly the derivable judgments. The
+[kernel workflow](.github/workflows/kernel.yml) checks that wrong decisions
+and an unsafe subscript break the proofs. See [FVDD](FVDD.md) for the
+interpretation, trusted assumptions and measured feedback time.
 
-If one rule requires reconstructing the entire proof, improve the
-representation or lemmas before increasing the language's scope.
+## Next experiment — context extension
+
+Prepending an assumption moves each existing variable one position to
+the right. Show that shifting a well-typed term accordingly preserves
+its type, and transfer the result to the public checker. Account for
+representable lengths and indices before implementing a shift on `i64`.
+Recheck the two milestones and measure the edit time before adding a
+binder.
 
 ## Later questions
 
@@ -58,7 +66,7 @@ extension has a checked result.
 
 | Question | Evidence to develop with the rules |
 | --- | --- |
-| What happens when a context grows? | Scope, renaming and weakening |
+| Which changes of context preserve typing? | Well-scoped renamings and their composition |
 | How should it bind and apply functions? | Capture-avoiding substitution and preservation for each reduction rule |
 | When may types depend on terms? | Well-formed families, substitution through types and a justified conversion check |
 | How should paths compute? | Dimension substitution and endpoint equations, starting with one path rule |

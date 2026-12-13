@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check the closed Jihoo kernel against its Lean specification."""
+"""Check the Jihoo kernel against its Lean specification."""
 
 import argparse
 import json
@@ -62,15 +62,15 @@ def main():
                            cwd=PROOFS, text=True, stdout=subprocess.PIPE)
     print(proof.stdout, end="", flush=True)
     proof.check_returncode()
-    if "Kernel.verified checked with axioms" not in proof.stdout:
+    if "Kernel.verified checked with axioms []" not in proof.stdout.splitlines():
         raise SystemExit("Lean did not report the verified theorem and its axiom audit")
 
     if not args.proof_only:
         command = [COMPILER, "run", "--no-cache", "-I", ".", CALLER]
         actual = subprocess.check_output(command, text=True)
-        if actual.splitlines() != ["true", "true", "false", "false"]:
-            raise SystemExit(f"Unexpected Jihoo decisions for Bool and Empty: {actual!r}")
-        print("All four Jihoo cases passed")
+        if actual.splitlines() != ["Kernel cases passed"]:
+            raise SystemExit(f"Unexpected kernel test output: {actual!r}")
+        print(actual, end="")
     if SOURCE.read_bytes() != source:
         raise SystemExit("The checker changed during verification. Run again.")
     print(f"Verified kernel/typing.jh in {time.monotonic() - start:.2f} s")
