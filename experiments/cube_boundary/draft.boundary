@@ -1,0 +1,5 @@
+# Missing edges may be omitted or written explicitly as ?.
+bottom = 00
+top = ?
+left = 01
+right = 01
