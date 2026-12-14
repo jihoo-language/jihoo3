@@ -7,6 +7,7 @@
 - [Formal verification-driven development (FVDD)](../FVDD.md)
 - [Kernel source](../kernel/typing.jh) · [Typing proof](../proofs/Typing.lean) · [Native cases](../tests/kernel.jh)
 - [Contributor guide](../AGENTS.md)
+- [Function extensionality and cubical paths in a small Jihoo checker (experiment)](../experiments/funext/README.md)
 - [Claude entry point](../CLAUDE.md)
 
 ## Compiler development
