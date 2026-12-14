@@ -1,0 +1,5 @@
+# A square boundary with no supplied interior.
+bottom = 00
+top = 11
+left = 01
+right = 01

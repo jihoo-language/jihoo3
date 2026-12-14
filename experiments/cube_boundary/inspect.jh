@@ -1,0 +1,293 @@
+import std.env
+import std.fmt
+import std.fs
+import std.sys
+
+#[derive(Eq)]
+enum Side { Bottom, Top, Left, Right }
+
+#[derive(Eq)]
+struct Edge { start: bool, end: bool }
+
+type Boundary = [Option(Edge); 4]
+
+#[derive(Eq)]
+struct Corner {
+    horizontal: Option(bool),
+    vertical: Option(bool),
+}
+
+type Report = [Corner; 4]
+
+struct Joint {
+    horizontal: Side,
+    vertical: Side,
+    horizontal_end: bool,
+    vertical_end: bool,
+}
+
+#[derive(Eq)]
+enum Status { Open, Matched, Conflict }
+
+fn slot(side: Side) -> i64 {
+    match side {
+        Side.Bottom => 0,
+        Side.Top => 1,
+        Side.Left => 2,
+        Side.Right => 3,
+    }
+}
+
+fn joint(i: i64) -> Joint {
+    // Horizontal edges run left to right; vertical edges run bottom to top.
+    Joint {
+        horizontal: if i < 2 { Side.Bottom } else { Side.Top },
+        vertical: if i % 2 == 0 { Side.Left } else { Side.Right },
+        horizontal_end: i % 2 != 0,
+        vertical_end: i >= 2,
+    }
+}
+
+fn endpoint(edge: Option(Edge), end: bool) -> Option(bool) {
+    match edge {
+        Some(e) => Some(if end { e.end } else { e.start }),
+        None => None,
+    }
+}
+
+fn inspect_corner(square: Boundary, j: Joint) -> Corner {
+    Corner {
+        horizontal: endpoint(square[slot(j.horizontal)], j.horizontal_end),
+        vertical: endpoint(square[slot(j.vertical)], j.vertical_end),
+    }
+}
+
+fn inspect(square: Boundary) -> Report {
+    [
+        inspect_corner(square, joint(0)), inspect_corner(square, joint(1)),
+        inspect_corner(square, joint(2)), inspect_corner(square, joint(3)),
+    ]
+}
+
+// A session retains its last report. An edit touches only the two incident
+// corners, including when it deletes an edge or replaces it with itself.
+struct Session {
+    square: Boundary,
+    corners: Report,
+}
+
+fn begin(square: Boundary) -> Session {
+    Session { square, corners: inspect(square) }
+}
+
+fn edit(inout session: Session, side: Side, edge: Option(Edge)) -> [bool; 4] {
+    session.square[slot(side)] = edge
+    var touched = [false; 4]
+    for i in 0..4 {
+        let j = joint(i)
+        if side == j.horizontal || side == j.vertical {
+            session.corners[i] = inspect_corner(session.square, j)
+            touched[i] = true
+        }
+    }
+    touched
+}
+
+fn status(c: Corner) -> Status {
+    match (c.horizontal, c.vertical) {
+        (Some(a), Some(b)) => if a == b { Status.Matched } else { Status.Conflict },
+        _ => Status.Open,
+    }
+}
+
+fn print_report(report: Report, touched: [bool; 4]) -> bool {
+    let names = ["bottom-left (0,0)", "bottom-right (1,0)", "top-left (0,1)", "top-right (1,1)"]
+    var conflict = false
+    var incomplete = false
+    for i in 0..4 {
+        let c = report[i]
+        let label = if touched[i] { "checked" } else { "cached" }
+        match status(c) {
+            Status.Open => {
+                incomplete = true
+                fmt.println("{} [{}]: open (horizontal {}, vertical {})",
+                    (names[i], label, describe(c.horizontal), describe(c.vertical)))
+            }
+            Status.Matched => fmt.println(
+                "{} [{}]: match ({})",
+                (names[i], label, describe(c.horizontal))
+            ),
+            Status.Conflict => {
+                conflict = true
+                fmt.println("{} [{}]: conflict (horizontal {}, vertical {})",
+                    (names[i], label, describe(c.horizontal), describe(c.vertical)))
+            }
+        }
+    }
+    if conflict { println("boundary: conflicting") }
+    else if incomplete { println("boundary: compatible but incomplete") }
+    else { println("boundary: complete and compatible") }
+    println("interior: unspecified")
+    !conflict
+}
+
+fn describe(v: Option(bool)) -> str {
+    match v {
+        Some(true) => "1",
+        Some(false) => "0",
+        None => "?",
+    }
+}
+
+fn side_name(side: Side) -> str {
+    match side {
+        Side.Bottom => "bottom",
+        Side.Top => "top",
+        Side.Left => "left",
+        Side.Right => "right",
+    }
+}
+
+fn parse_side(name: str) -> Result(Side, String) {
+    match name {
+        "bottom" => Ok(Side.Bottom),
+        "top" => Ok(Side.Top),
+        "left" => Ok(Side.Left),
+        "right" => Ok(Side.Right),
+        _ => Err("unknown edge: " + name),
+    }
+}
+
+fn parse_edge(value: str) -> Result(Option(Edge), String) {
+    match value {
+        "?" => Ok(None),
+        "00" => Ok(Some(Edge { start: false, end: false })),
+        "01" => Ok(Some(Edge { start: false, end: true })),
+        "10" => Ok(Some(Edge { start: true, end: false })),
+        "11" => Ok(Some(Edge { start: true, end: true })),
+        _ => Err("expected ?, 00, 01, 10, or 11; got " + value),
+    }
+}
+
+fn parse(source: str) -> Result(Boundary, String) {
+    var square: Boundary = [None; 4]
+    var seen = [false; 4]
+    let lines = source.lines()
+    for number in 0..lines.len() {
+        let line = lines[number].trim()
+        if line.is_empty() || line.starts_with("#") { continue }
+        let Some((key, value)) = line.split_once("=") else {
+            return Err(fmt.format("line {}: expected edge = value", (number + 1,)))
+        }
+        let side = parse_side(key.trim()).map_err(
+            fn(e) { fmt.format("line {}: {}", (number + 1, e.as_str())) }
+        )?
+        let i = slot(side)
+        if seen[i] {
+            return Err(fmt.format("line {}: duplicate edge {}", (number + 1, key.trim())))
+        }
+        square[i] = parse_edge(value.trim()).map_err(
+            fn(e) { fmt.format("line {}: {}", (number + 1, e.as_str())) }
+        )?
+        seen[i] = true
+    }
+    Ok(square)
+}
+
+fn run(args: [str]) -> Result(bool, String) {
+    let is_inspect = args.len == 3 && args[1] == "inspect"
+    let is_edit = args.len >= 5 && args.len % 2 == 1 && args[1] == "edit"
+    if !is_inspect && !is_edit {
+        return Err("usage: inspect FILE | edit FILE SIDE EDGE [SIDE EDGE ...]".to_string())
+    }
+    let source = fs.read_file(args[2]).map_err(fn(e) { fmt.format("{}: {}", (args[2], e)) })?
+    var session = begin(parse(source.as_str())?)
+    if is_edit {
+        var edits = Vec((Side, Option(Edge))).new()
+        var i = 3
+        while i < args.len {
+            edits.push((parse_side(args[i])?, parse_edge(args[i + 1])?))
+            i += 2
+        }
+        var compatible = true
+        for (side, edge) in edits {
+            let touched = edit(&session, side, edge)
+            if edits.len() > 1 { fmt.println("edit: {}", (side_name(side),)) }
+            compatible = print_report(session.corners, touched)
+        }
+        return Ok(compatible)
+    }
+    Ok(print_report(session.corners, [true; 4]))
+}
+
+fn main() {
+    let args = env.args()
+    match run(args.as_slice()) {
+        Ok(true) => {},
+        Ok(false) => sys.exit(1),
+        Err(message) => {
+            fmt.eprintln("{}", (message,))
+            sys.exit(2)
+        }
+    }
+}
+
+#[test]
+fn corners_keep_both_endpoints() {
+    let square = parse("bottom=00\ntop=10\nleft=01\nright=01\n").unwrap()
+    let result = inspect(square)
+    assert(status(result[0]) == Status.Matched, "bottom-left should match")
+    assert(status(result[1]) == Status.Matched, "bottom-right should match")
+    assert(status(result[2]) == Status.Matched, "top-left should match")
+    assert(result[3].horizontal == Some(false), "lost the horizontal endpoint")
+    assert(result[3].vertical == Some(true), "lost the vertical endpoint")
+    assert(status(result[3]) == Status.Conflict, "missed the top-right conflict")
+}
+
+#[test]
+fn invalid_and_incomplete_sources() {
+    assert(parse("top=?\ntop=11").is_err(), "missing edge still counts as a declaration")
+    assert(parse("  ridge=00").is_err(), "accepted an unknown edge")
+    assert(parse("top=010").is_err(), "accepted an unknown endpoint pair")
+    assert(parse("top 00").is_err(), "accepted a line without an equals sign")
+    let result = inspect(parse("# draft\n\n top = 10\n").unwrap())
+    assert(result[2].horizontal == Some(true), "lost the one known value")
+    assert(result[2].vertical.is_none(), "invented the missing value")
+    assert(status(result[2]) == Status.Open, "incomplete is not a match")
+}
+
+#[test]
+fn all_finite_edits_match_a_fresh_inspection() {
+    let possibilities = [parse_edge("?").unwrap(), parse_edge("00").unwrap(),
+        parse_edge("01").unwrap(), parse_edge("10").unwrap(), parse_edge("11").unwrap()]
+    let sides = [Side.Bottom, Side.Top, Side.Left, Side.Right]
+    // Expected incidence from the diagram, independent of joint().
+    let expected = [[true, true, false, false], [false, false, true, true],
+        [true, false, true, false], [false, true, false, true]]
+    for bottom in possibilities {
+        for top in possibilities {
+            for left in possibilities {
+                for right in possibilities {
+                    for i in 0..sides.len {
+                        let side = sides[i]
+                        for replacement in possibilities {
+                            var session = begin([bottom, top, left, right])
+                            var changed = [bottom, top, left, right]
+                            changed[i] = replacement
+                            let touched = edit(&session, side, replacement)
+                            assert(
+                                touched == expected[i],
+                                "touched a nonincident corner or skipped an incident corner"
+                            )
+                            assert(session.square == changed, "edit did not store the replacement")
+                            assert(
+                                session.corners == inspect(changed),
+                                "cached report disagrees with fresh inspection"
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

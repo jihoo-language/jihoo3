@@ -7,6 +7,7 @@
 - [Formal verification-driven development (FVDD)](../FVDD.md)
 - [Kernel source](../kernel/typing.jh) · [Typing proof](../proofs/Typing.lean) · [Native cases](../tests/kernel.jh)
 - [Contributor guide](../AGENTS.md)
+- [Cube boundary workbench (experiment)](../experiments/cube_boundary/README.md)
 - [Claude entry point](../CLAUDE.md)
 
 ## Compiler development
