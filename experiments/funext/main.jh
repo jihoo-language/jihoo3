@@ -3,7 +3,9 @@
 enum Node {
     Var(i64), Universe(i64), Dim, End(bool),
     Pi(i64, i64), Lam(i64), App(i64, i64),
-    Path(i64, i64, i64), Line(i64), At(i64, i64),
+    Path(i64, i64, i64), Line(i64), At(i64, i64), Rev(i64),
+    // Fill(bottom, left, right, i, j); the side bodies bind j independently.
+    Fill(i64, i64, i64, i64, i64),
 }
 
 enum Change { Lift(i64), Substitute(i64) }
@@ -61,6 +63,14 @@ fn rewrite(inout c: Core, t: i64, depth: i64, change: Change) -> Result(i64, str
         Node.Line(body) => Node.Line(rewrite(&c, body, depth + 1, change)?),
         Node.App(f, x) => Node.App(rewrite(&c, f, depth, change)?, rewrite(&c, x, depth, change)?),
         Node.At(p, i) => Node.At(rewrite(&c, p, depth, change)?, rewrite(&c, i, depth, change)?),
+        Node.Rev(i) => Node.Rev(rewrite(&c, i, depth, change)?),
+        Node.Fill(p, l, r, i, j) => Node.Fill(
+            rewrite(&c, p, depth, change)?,
+            rewrite(&c, l, depth + 1, change)?,
+            rewrite(&c, r, depth + 1, change)?,
+            rewrite(&c, i, depth, change)?,
+            rewrite(&c, j, depth, change)?
+        ),
         Node.Path(a, l, r) => Node.Path(
             rewrite(&c, a, depth, change)?,
             rewrite(&c, l, depth, change)?,
@@ -89,10 +99,11 @@ fn whnf(inout c: Core, ctx: Vec(i64), t: i64) -> Result(i64, str) {
         Node.At(p, i) => {
             let np = whnf(&c, ctx, p)?
             let head = c.nodes[np]
-            let dim = c.nodes[i]
+            let ni = whnf(&c, ctx, i)?
+            let dim = c.nodes[ni]
             match head {
                 Node.Line(body) => {
-                    let next = subst(&c, body, i)?
+                    let next = subst(&c, body, ni)?
                     whnf(&c, ctx, next)
                 },
                 _ => match dim {
@@ -104,7 +115,34 @@ fn whnf(inout c: Core, ctx: Vec(i64), t: i64) -> Result(i64, str) {
                         }
                         whnf(&c, ctx, if right { r } else { l })
                     },
-                    _ => if np == p { Ok(t) } else { Ok(add(&c, Node.At(np, i))) },
+                    _ => if np == p && ni == i { Ok(t) } else { Ok(add(&c, Node.At(np, ni))) },
+                },
+            }
+        },
+        Node.Rev(i) => {
+            let ni = whnf(&c, ctx, i)?
+            match c.nodes[ni] {
+                Node.End(right) => Ok(add(&c, Node.End(!right))),
+                Node.Rev(j) => Ok(j),
+                _ => if ni == i { Ok(t) } else { Ok(add(&c, Node.Rev(ni))) },
+            }
+        },
+        Node.Fill(p, l, r, i, j) => {
+            let nj = whnf(&c, ctx, j)?
+            let ni = whnf(&c, ctx, i)?
+            if c.nodes[nj] == Node.End(false) {
+                let bottom = add(&c, Node.At(p, ni))
+                return whnf(&c, ctx, bottom)
+            }
+            match c.nodes[ni] {
+                Node.End(is_right) => {
+                    let side = subst(&c, if is_right { r } else { l }, nj)?
+                    whnf(&c, ctx, side)
+                },
+                _ => if ni == i && nj == j {
+                    Ok(t)
+                } else {
+                    Ok(add(&c, Node.Fill(p, l, r, ni, nj)))
                 },
             }
         },
@@ -132,6 +170,11 @@ fn infer(inout c: Core, ctx: Vec(i64), t: i64) -> Result(i64, str) {
             Ok(add(&c, Node.Universe(n + 1)))
         },
         Node.End(_) => Ok(add(&c, Node.Dim)),
+        Node.Rev(i) => {
+            let ty = infer(&c, ctx, i)?
+            if c.nodes[ty] != Node.Dim { return Err("reversal expects a dimension") }
+            Ok(ty)
+        },
         Node.Pi(a, b) => {
             let ua = universe(&c, ctx, a)?
             let inner = enter(ctx, a)
@@ -163,6 +206,29 @@ fn infer(inout c: Core, ctx: Vec(i64), t: i64) -> Result(i64, str) {
             }
             Ok(a)
         },
+        Node.Fill(p, l, r, i, j) => {
+            let ti = infer(&c, ctx, i)?
+            let tj = infer(&c, ctx, j)?
+            if c.nodes[ti] != Node.Dim || c.nodes[tj] != Node.Dim {
+                return Err("fill expects two dimensions")
+            }
+            let base_ty = infer(&c, ctx, p)?
+            let normal = whnf(&c, ctx, base_ty)?
+            let Node.Path(a, x, y) = c.nodes[normal] else {
+                return Err("fill expects a bottom path")
+            }
+            let dim = add(&c, Node.Dim)
+            let inner = enter(ctx, dim)
+            let lifted_a = lift(&c, a, 1)?
+            check(&c, inner, l, lifted_a)?
+            check(&c, inner, r, lifted_a)?
+            let zero = add(&c, Node.End(false))
+            let left_bottom = subst(&c, l, zero)?
+            let right_bottom = subst(&c, r, zero)?
+            if !at_type(&c, ctx, left_bottom, x, a)? { return Err("fill bottom-left mismatch") }
+            if !at_type(&c, ctx, right_bottom, y, a)? { return Err("fill bottom-right mismatch") }
+            Ok(a)
+        },
         _ => Err("this term needs an expected type"),
     }
 }
@@ -182,6 +248,21 @@ fn equal(inout c: Core, ctx: Vec(i64), t: i64, u: i64) -> Result(bool, str) {
             equal(&c, ctx, f, g)? && equal(&c, ctx, arg, other)?
         ),
         (Node.At(p, i), Node.At(q, j)) => Ok(equal(&c, ctx, p, q)? && equal(&c, ctx, i, j)?),
+        (Node.Rev(i), Node.Rev(j)) => equal(&c, ctx, i, j),
+        (Node.Fill(p, l, r, i, j), Node.Fill(q, m, n, k, h)) => {
+            if !equal(&c, ctx, p, q)? || !equal(&c, ctx, i, k)? || !equal(&c, ctx, j, h)? {
+                return Ok(false)
+            }
+            let bottom = infer(&c, ctx, p)?
+            let normal = whnf(&c, ctx, bottom)?
+            let Node.Path(carrier, _, _) = c.nodes[normal] else {
+                return Err("fill expects a bottom path")
+            }
+            let dim = add(&c, Node.Dim)
+            let inner = enter(ctx, dim)
+            let lifted = lift(&c, carrier, 1)?
+            Ok(at_type(&c, inner, l, m, lifted)? && at_type(&c, inner, r, n, lifted)?)
+        },
         (Node.Pi(d, cod), Node.Pi(e, other)) => {
             if !equal(&c, ctx, d, e)? { return Ok(false) }
             let inner = enter(ctx, d)
@@ -214,6 +295,18 @@ fn at_type(inout c: Core, ctx: Vec(i64), t: i64, u: i64, ty: i64) -> Result(bool
             let rhs = add(&c, Node.App(lu, x))
             let inner = enter(ctx, domain)
             at_type(&c, inner, lhs, rhs, codomain)
+        },
+        Node.Path(carrier, _, _) => {
+            // Judgmental Path-eta: use a fresh dimension, not just 0 and 1.
+            let dim = add(&c, Node.Dim)
+            let inner = enter(ctx, dim)
+            let d = add(&c, Node.Var(0))
+            let lt = lift(&c, t, 1)?
+            let lu = lift(&c, u, 1)?
+            let lhs = add(&c, Node.At(lt, d))
+            let rhs = add(&c, Node.At(lu, d))
+            let lifted = lift(&c, carrier, 1)?
+            at_type(&c, inner, lhs, rhs, lifted)
         },
         _ => equal(&c, ctx, t, u),
     }
@@ -317,6 +410,12 @@ fn main() {
     let Err(msg1) = demo(1) else { panic("accepted a wrong right endpoint") }
     println(msg0)
     println(msg1)
+    var c = core()
+    compose_example(&c, 0).unwrap()
+    println("ACCEPT: closed homogeneous path composition via square filling")
+    var unit = core()
+    right_unit(&unit, 0).unwrap()
+    println("ACCEPT: closed right-unit law for paths")
 }
 
 #[test]
@@ -354,4 +453,401 @@ fn substitution_does_not_capture_an_open_argument() {
     let normal = whnf(&c, ctx, example).unwrap()
     let Node.Lam(result) = c.nodes[normal] else { panic("lost the inner binder") }
     assert(c.nodes[result] == Node.Var(1), "captured a under the inner binder")
+}
+
+fn bind_lambdas(inout c: Core, term: i64, n: i64) -> i64 {
+    var result = term
+    for _ in 0..n { result = add(&c, Node.Lam(result)) }
+    result
+}
+
+fn check_closed(inout c: Core, term: i64, signature: i64) -> Result((), str) {
+    let empty = Vec(i64).new()
+    let _ = universe(&c, empty, signature)?
+    check(&c, empty, term, signature)
+}
+
+#[test]
+fn polymorphic_identity_without_paths() {
+    var c = core()
+    let u = add(&c, Node.Universe(0))
+    let v0 = add(&c, Node.Var(0))
+    let v1 = add(&c, Node.Var(1))
+    let fn_type = add(&c, Node.Pi(v0, v1))
+    let ty = add(&c, Node.Pi(u, fn_type))
+    let term = bind_lambdas(&c, v0, 2)
+    check_closed(&c, term, ty).unwrap()
+}
+
+#[test]
+fn path_reflexivity_for_arbitrary_type_and_value() {
+    var c = core()
+    let u = add(&c, Node.Universe(0))
+    let v0 = add(&c, Node.Var(0))
+    let v1 = add(&c, Node.Var(1))
+    let path = add(&c, Node.Path(v1, v0, v0))
+    let over_value = add(&c, Node.Pi(v0, path))
+    let ty = add(&c, Node.Pi(u, over_value))
+    let constant = add(&c, Node.Line(v1))
+    let term = bind_lambdas(&c, constant, 2)
+    check_closed(&c, term, ty).unwrap()
+}
+
+fn congruence(inout c: Core, swapped: bool) -> Result((), str) {
+    // (A B : U0) (f : A -> B) (x y : A) (p : Path A x y)
+    // -> Path B (f x) (f y).
+    let u = add(&c, Node.Universe(0))
+    let a0 = add(&c, Node.Var(0))
+    let a1 = add(&c, Node.Var(1))
+    let a2 = add(&c, Node.Var(2))
+    let a3 = add(&c, Node.Var(3))
+    let a4 = add(&c, Node.Var(4))
+    let f_ty = add(&c, Node.Pi(a1, a1))
+    let p_ty = add(&c, Node.Path(a4, a1, a0))
+    let fx = add(&c, Node.App(a3, a2))
+    let fy = add(&c, Node.App(a3, a1))
+    let result = add(&c, if swapped { Node.Path(a4, fy, fx) } else { Node.Path(a4, fx, fy) })
+    let after_y = add(&c, Node.Pi(p_ty, result))
+    let after_x = add(&c, Node.Pi(a3, after_y))
+    let after_f = add(&c, Node.Pi(a2, after_x))
+    let after_b = add(&c, Node.Pi(f_ty, after_f))
+    let after_a = add(&c, Node.Pi(u, after_b))
+    let ty = add(&c, Node.Pi(u, after_a))
+    // lambda A B f x y p -> line i -> f (p @ i)
+    let at = add(&c, Node.At(a1, a0))
+    let body = add(&c, Node.App(a4, at))
+    let line = add(&c, Node.Line(body))
+    let term = bind_lambdas(&c, line, 6)
+    check_closed(&c, term, ty)
+}
+
+#[test]
+fn ordinary_function_maps_paths() {
+    var c = core()
+    congruence(&c, false).unwrap()
+}
+
+#[test]
+fn ordinary_function_does_not_map_path_to_swapped_endpoints() {
+    var c = core()
+    let Err(reason) = congruence(&c, true) else { panic("accepted swapped endpoints") }
+    assert(reason == "path endpoint 0 mismatch", "not the intended rejection")
+}
+
+#[test]
+fn known_limit_unannotated_lambda_as_application_head() {
+    var c = core()
+    let u = add(&c, Node.Universe(0))
+    let a = add(&c, Node.Var(0))
+    let under_x = add(&c, Node.Var(1))
+    let abs = add(&c, Node.Lam(a))
+    let application = add(&c, Node.App(abs, a))
+    let context_a = enter(Vec(i64).new(), u)
+    let context_x = enter(context_a, a)
+    let Err(reason) = check(&c, context_x, application, under_x) else {
+        panic("expected no type inference for an unannotated lambda head")
+    }
+    assert(reason == "this term needs an expected type", "not the expected unsupported case")
+}
+
+fn symmetry(inout c: Core, mode: i64) -> Result((), str) {
+    // (A : U0) (x y : A) (p : Path A x y) -> Path A y x.
+    let u = add(&c, Node.Universe(0))
+    let p0 = v(&c, 0)
+    let p1 = v(&c, 1)
+    let p2 = v(&c, 2)
+    let p3 = v(&c, 3)
+    let given = add(&c, Node.Path(p2, p1, p0))
+    let goal = add(&c, if mode == 3 { Node.Path(p3, p2, p1) } else { Node.Path(p3, p1, p2) })
+    let under_y = add(&c, Node.Pi(given, goal))
+    let under_x = add(&c, Node.Pi(p1, under_y))
+    let under_a = add(&c, Node.Pi(p0, under_x))
+    let signature = add(&c, Node.Pi(u, under_a))
+
+    // Within the line: i=0, p=1, y=2, x=3, A=4.
+    let dimension = match mode {
+        1 => add(&c, Node.End(true)),
+        2 => add(&c, Node.Rev(p2)),
+        4 => p0,
+        _ => add(&c, Node.Rev(p0)),
+    }
+    let body = add(&c, Node.At(p1, dimension))
+    let line = add(&c, Node.Line(body))
+    let term = bind_lambdas(&c, line, 4)
+    check_closed(&c, term, signature)
+}
+
+#[test]
+fn reverses_an_arbitrary_path() {
+    var c = core()
+    symmetry(&c, 0).unwrap()
+}
+
+#[test]
+fn checks_reversal_endpoints_independently() {
+    var c = core()
+    let Err(right) = symmetry(&c, 1) else { panic("accepted constant right endpoint") }
+    let Err(left) = symmetry(&c, 3) else { panic("accepted reversal at the original type") }
+    let Err(forward) = symmetry(&c, 4) else { panic("accepted unchanged dimension as the reverse") }
+    assert(right == "path endpoint 1 mismatch", "did not reject the constant witness at endpoint 1")
+    assert(left == "path endpoint 0 mismatch", "did not reject reversed endpoints at endpoint 0")
+    assert(forward == "path endpoint 0 mismatch", "did not reject the original direction")
+}
+
+#[test]
+fn cannot_reverse_ordinary_terms() {
+    var c = core()
+    let Err(reason) = symmetry(&c, 2) else { panic("accepted reversal of a term") }
+    assert(reason == "reversal expects a dimension", "wrong kind rejection")
+}
+
+#[test]
+fn double_reversal_computes_on_an_abstract_dimension() {
+    var c = core()
+    // A : U0, x : A, y : A, p : Path A x y, i : Dim
+    let u = add(&c, Node.Universe(0))
+    let d = add(&c, Node.Dim)
+    let i = v(&c, 0)
+    let p = v(&c, 1)
+    let a = v(&c, 4)
+    let k = v(&c, 2)
+    let path_ty = add(&c, Node.Path(k, p, i))
+    let scope_a = enter(Vec(i64).new(), u)
+    let scope_x = enter(scope_a, i)
+    let scope_y = enter(scope_x, p)
+    let scope_p = enter(scope_y, path_ty)
+    let scope = enter(scope_p, d)
+    let ri = add(&c, Node.Rev(i))
+    let rri = add(&c, Node.Rev(ri))
+    let original = add(&c, Node.At(p, i))
+    let twice = add(&c, Node.At(p, rri))
+    check(&c, scope, original, a).unwrap()
+    check(&c, scope, twice, a).unwrap()
+    assert(at_type(&c, scope, original, twice, a).unwrap(), "did not compute under abstract i")
+}
+
+#[test]
+fn finite_reversal_table() {
+    // Independent oracle: each additional reversal toggles parity.
+    // Check 13 depths for each of the two endpoints and one neutral dimension.
+    var c = core()
+    let dim = add(&c, Node.Dim)
+    let abstract = v(&c, 0)
+    let scope = enter(Vec(i64).new(), dim)
+    let zero = add(&c, Node.End(false))
+    let one = add(&c, Node.End(true))
+    let reversed_abstract = add(&c, Node.Rev(abstract))
+    var from_zero = zero
+    var from_one = one
+    var from_abstract = abstract
+    for depth in 0..13 {
+        let odd = depth % 2 == 1
+        assert(equal(&c, scope, from_zero, if odd { one } else { zero }).unwrap(), "zero parity")
+        assert(equal(&c, scope, from_one, if odd { zero } else { one }).unwrap(), "one parity")
+        assert(
+            equal(&c, scope, from_abstract, if odd { reversed_abstract } else { abstract }).unwrap(),
+            "neutral parity"
+        )
+        from_zero = add(&c, Node.Rev(from_zero))
+        from_one = add(&c, Node.Rev(from_one))
+        from_abstract = add(&c, Node.Rev(from_abstract))
+    }
+    assert(
+        !equal(&c, scope, abstract, reversed_abstract).unwrap(),
+        "identified opposite dimensions"
+    )
+}
+
+// The closed composition proof and the independent square witnesses below
+// use only the filler introduction, not a built-in transitivity theorem.
+fn compose_example(inout c: Core, mode: i64) -> Result((), str) {
+    let u = add(&c, Node.Universe(0))
+    let v0 = v(&c, 0)
+    let v1 = v(&c, 1)
+    let v2 = v(&c, 2)
+    let v3 = v(&c, 3)
+    let v4 = v(&c, 4)
+    let v5 = v(&c, 5)
+    let v6 = v(&c, 6)
+    let p_type = add(&c, Node.Path(v3, v2, v1))
+    let q_type = add(&c, if mode == 2 { Node.Path(v4, v3, v1) } else { Node.Path(v4, v2, v1) })
+    let target = add(&c, Node.Path(v5, v4, v2))
+    let over_q = add(&c, Node.Pi(q_type, target))
+    let over_p = add(&c, Node.Pi(p_type, over_q))
+    let over_z = add(&c, Node.Pi(v2, over_p))
+    let over_y = add(&c, Node.Pi(v1, over_z))
+    let over_x = add(&c, Node.Pi(v0, over_y))
+    let signature = add(&c, Node.Pi(u, over_x))
+
+    // In the outer line: i=0, q=1, p=2, z=3, y=4, x=5, A=6.
+    // Inside a side body j adds one more binder.
+    let one = add(&c, Node.End(true))
+    let right = add(&c, Node.At(v2, v0))
+    let left = if mode == 1 { v5 } else { v6 }
+    let height = if mode == 3 { v5 } else { one }
+    let point = add(&c, Node.Fill(v2, left, right, v0, height))
+    let line = add(&c, Node.Line(point))
+    let term = bind_lambdas(&c, line, 6)
+    check_closed(&c, term, signature)
+}
+
+#[test]
+fn accepts_closed_path_composition() {
+    var c = core()
+    compose_example(&c, 0).unwrap()
+}
+
+#[test]
+fn rejects_each_bad_gluing_and_non_dimension() {
+    var c = core()
+    let Err(left) = compose_example(&c, 1) else { panic("accepted the wrong bottom-left corner") }
+    let Err(right) = compose_example(&c, 2) else { panic("accepted paths that do not meet") }
+    let Err(kind) = compose_example(&c, 3) else { panic("accepted a term as fill height") }
+    assert(left == "fill bottom-left mismatch", "wrong left mismatch diagnostic")
+    assert(right == "fill bottom-right mismatch", "wrong right mismatch diagnostic")
+    assert(kind == "fill expects two dimensions", "wrong dimension diagnostic")
+}
+
+#[test]
+fn computes_all_three_faces_of_an_arbitrary_square() {
+    var c = core()
+    let u = add(&c, Node.Universe(0))
+    let dim = add(&c, Node.Dim)
+    let v0 = v(&c, 0)
+    let v1 = v(&c, 1)
+    let v2 = v(&c, 2)
+    let v3 = v(&c, 3)
+    let v4 = v(&c, 4)
+    let v5 = v(&c, 5)
+    let v6 = v(&c, 6)
+    let v9 = v(&c, 9)
+    let z = add(&c, Node.End(false))
+    let o = add(&c, Node.End(true))
+    // A : U0; x y z w : A; p : x~y; l : x~z; r : y~w; i j : Dim.
+    let base_ty = add(&c, Node.Path(v4, v3, v2))
+    let left_ty = add(&c, Node.Path(v5, v4, v2))
+    let right_ty = add(&c, Node.Path(v6, v4, v2))
+    let a = enter(Vec(i64).new(), u)
+    let x = enter(a, v0)
+    let y = enter(x, v1)
+    let z_scope = enter(y, v2)
+    let w = enter(z_scope, v3)
+    let p = enter(w, base_ty)
+    let l = enter(p, left_ty)
+    let r = enter(l, right_ty)
+    let i = enter(r, dim)
+    let ctx = enter(i, dim)
+    let left = add(&c, Node.At(v4, v0))
+    let right = add(&c, Node.At(v3, v0))
+
+    let bottom = add(&c, Node.Fill(v4, left, right, v1, z))
+    let lhs = add(&c, Node.Fill(v4, left, right, z, v0))
+    let rhs = add(&c, Node.Fill(v4, left, right, o, v0))
+    let bottom_expected = add(&c, Node.At(v4, v1))
+    let lhs_expected = add(&c, Node.At(v3, v0))
+    let rhs_expected = add(&c, Node.At(v2, v0))
+    check(&c, ctx, bottom, v9).unwrap()
+    check(&c, ctx, lhs, v9).unwrap()
+    check(&c, ctx, rhs, v9).unwrap()
+    assert(at_type(&c, ctx, bottom, bottom_expected, v9).unwrap(), "bottom face did not compute")
+    assert(at_type(&c, ctx, lhs, lhs_expected, v9).unwrap(), "left face did not compute")
+    assert(at_type(&c, ctx, rhs, rhs_expected, v9).unwrap(), "right face did not compute")
+
+    let top = add(&c, Node.Fill(v4, left, right, v1, o))
+    check(&c, ctx, top, v9).unwrap()
+    let normal_top = whnf(&c, ctx, top).unwrap()
+    assert(c.nodes[normal_top] == c.nodes[top], "made up a reduction in the middle of the open top")
+
+    // Independently allocated but convertible side bodies.
+    let copied_l = add(&c, Node.At(v4, v0))
+    let copied_r = add(&c, Node.At(v3, v0))
+    let duplicate = add(&c, Node.Fill(v4, copied_l, copied_r, v1, o))
+    check(&c, ctx, duplicate, v9).unwrap()
+    assert(at_type(&c, ctx, duplicate, top, v9).unwrap(), "could not compare equivalent fillers")
+
+    // Keep every component except the right side. Its bottom endpoint
+    // agrees with the base, but the side itself is not convertible.
+    let constant_y = v(&c, 8)
+    let different = add(&c, Node.Fill(v4, left, constant_y, v1, o))
+    check(&c, ctx, different, v9).unwrap()
+    assert(!at_type(&c, ctx, different, top, v9).unwrap(), "ignored the right side of a filler")
+
+    // An invalid right side must be refused even when evaluating the left face.
+    let bad = add(&c, Node.Fill(v4, left, left, z, v0))
+    let Err(reason) = check(&c, ctx, bad, v9) else { panic("skipped the unused right side") }
+    assert(reason == "fill bottom-right mismatch", "wrong hidden side diagnostic")
+}
+
+// Scope and local justification (not a formal proof of this checker):
+// The primitive is a homogeneous open-square filler, not a theorem
+// derived from the previous calculus. At j=0 it returns p @ i,
+// and at i=0 or i=1 it substitutes j into the chosen side body.
+// At (0,0) the first and second rules are compatible by the checked
+// equation l[0] = p@0. At (1,0) they agree by r[0] = p@1.
+// Away from the known faces the chosen filler remains symbolic.
+// Assuming uniform homogeneous Kan fillers, the composition proof is
+// the top of the square with p on the bottom, x on the left, q on the right.
+// This experiment does not implement arbitrary face formulas, PathP,
+// a complete conversion procedure, or verification of soundness.
+
+// In any scope extended by the indicated number of dimensions from
+// A,x,y,p, build the square with constant x and y as its sides.
+fn unit_point(inout c: Core, dims: i64, i: i64, j: i64) -> i64 {
+    let p = v(&c, dims)
+    let x = v(&c, dims + 3)
+    let y = v(&c, dims + 2)
+    add(&c, Node.Fill(p, x, y, i, j))
+}
+
+fn right_unit(inout c: Core, mode: i64) -> Result((), str) {
+    // (A : U0) (x y : A) (p : Path A x y)
+    //     -> Path (Path A x y) p (p followed by refl y)
+    let u = add(&c, Node.Universe(0))
+    let x_type = v(&c, 0)
+    let y_type = v(&c, 1)
+    let before_p_a = v(&c, 2)
+    let before_p_x = v(&c, 1)
+    let before_p_y = v(&c, 0)
+    let p_type = add(&c, Node.Path(before_p_a, before_p_x, before_p_y))
+    let path_type = lift(&c, p_type, 1)?
+    let p = v(&c, 0)
+
+    // The statement's top edge is built independently from the witness.
+    let top_i = v(&c, 0)
+    let height = add(&c, Node.End(true))
+    let top_point = unit_point(&c, 1, top_i, height)
+    let composite = add(&c, Node.Line(top_point))
+    let goal = add(&c, Node.Path(path_type, p, composite))
+    let under_y = add(&c, Node.Pi(p_type, goal))
+    let under_x = add(&c, Node.Pi(y_type, under_y))
+    let under_a = add(&c, Node.Pi(x_type, under_x))
+    let signature = add(&c, Node.Pi(u, under_a))
+
+    // In the witness i=0 and j=1 are indices, not interval endpoints.
+    let i = v(&c, 0)
+    let j = match mode {
+        1 => add(&c, Node.End(false)),
+        2 => add(&c, Node.End(true)),
+        _ => v(&c, 1),
+    }
+    let point = unit_point(&c, 2, i, j)
+    let inner = add(&c, Node.Line(point))
+    let square = add(&c, Node.Line(inner))
+    let term = bind_lambdas(&c, square, 4)
+    check_closed(&c, term, signature)
+}
+
+#[test]
+fn accepts_closed_right_unit_law() {
+    var c = core()
+    right_unit(&c, 0).unwrap()
+}
+
+#[test]
+fn same_endpoints_do_not_make_the_paths_convertible() {
+    var c = core()
+    let Err(top) = right_unit(&c, 1) else { panic("accepted constant bottom as a square") }
+    let Err(bottom) = right_unit(&c, 2) else { panic("accepted constant top as a square") }
+    assert(top == "path endpoint 1 mismatch", "could not distinguish the top path")
+    assert(bottom == "path endpoint 0 mismatch", "could not distinguish the bottom path")
 }

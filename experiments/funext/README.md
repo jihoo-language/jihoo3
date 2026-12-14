@@ -1,8 +1,8 @@
-# Function extensionality in a small Jihoo checker
+# Function extensionality and small cubical path experiments
 
-This standalone experiment checks a closed witness for dependent function
-extensionality. The family may depend on the ordinary argument `x`, but
-not on the path dimension; `Path` is homogeneous.
+This standalone Jihoo checker accepts a closed witness for dependent function
+extensionality. The family may depend on the ordinary argument `x`, but not
+on the path dimension; `Path` is homogeneous.
 
 ```text
 funext :
@@ -14,13 +14,27 @@ funext :
 funext = lambda A B f g h -> line i -> lambda x -> (h x) @ i
 ```
 
-The proof and its statement are separate expressions built as core syntax in
-the file. There is no funext opcode, axiom, or preinstalled proof. With `i`
-abstract, the body at `x` has type `B x` by path application. For `i = 0`,
-the body reduces to `lambda x -> f x` by the endpoint rule; Pi-eta compares it
-with `f`. At `i = 1`, the same steps give `g`. Both endpoints are checked
-as part of line introduction, not assumed from its declared type. The witness
-follows [the usual Cubical Agda construction](https://agda.github.io/cubical/Cubical.Foundations.Prelude.html).
+There is no funext primitive or axiom. At the endpoints the witness
+reduces to `lambda x -> f x` and `lambda x -> g x`; typed Pi-eta
+compares them with `f` and `g`.
+
+## Further experiments
+
+- **Symmetry:** `line i -> p @ (~i)` reverses an arbitrary path. Dimension
+  reversal exchanges endpoints and computes `~(~i) = i` even for abstract `i`.
+- **Composition:** a primitive homogeneous open-square filler computes on
+  three faces. Put `p : Path A x y` on the bottom, constant `x` on the
+  left, and `q : Path A y z` on the right. Its top is a path from `x`
+  to `z`. The checker validates both bottom corners before accepting
+  the filler. Off the given faces the filler remains symbolic.
+- **Right unit:** when the right face is constant `y`, the square witnesses
+  a path from `p` to `p` followed by reflexivity. These two paths are
+  not treated as definitionally equal. Typed Path-eta compares paths at
+  a fresh dimension, and filler congruence compares the bottom, both
+  side bodies, and both coordinates.
+
+For the analogous constructions, see the
+[Cubical Agda manual](https://agda.readthedocs.io/en/v2.6.4.3/language/cubical.html).
 
 ## Reproduce
 
@@ -30,20 +44,19 @@ out/dev-jihoo run experiments/funext/main.jh
 out/dev-jihoo test experiments/funext/main.jh
 ```
 
-The demo prints one acceptance and two expected endpoint rejections.
-The tests also reject using a term binder as a dimension or using an
-out-of-scope index, and check capture avoidance with an open argument.
-Deleting the endpoint-1 condition in a temporary copy makes the endpoint
-regression fail, because the fixed-zero witness is then wrongly accepted.
+The demo checks closed function extensionality, composition, and right unit.
+The 19 tests also cover independent identity/reflexivity/congruence proofs,
+scope and substitution, dimension reversal, rejected square gluings, and
+bad witnesses. In temporary copies, removing filler congruence or Path-eta
+rejects the valid right-unit witness. Treating paths of the same type as
+equal without inspecting their interiors admits an invalid constant square.
 
 ## Trust and scope
 
-The checker and demo are written in Jihoo, use its standard library, and
-do not run Lean. The syntax is assembled in-process rather than read from
-external proof files. Binding, Pi-eta, homogeneous path abstraction and
-application, and endpoint computation are implemented directly. Fuel
-exhaustion returns an error, not a logical refutation; conversion is
-deliberately incomplete. The experiment does not implement PathP, transport,
-composition, or univalence. Accepting a derivation in this checker does not
-certify the checker or prove metatheorems such as consistency and canonicity.
-Nothing in the verified jihoo3 kernel or its proof gate is changed.
+The checker body is 344 physical lines (320 excluding blank lines and
+full-line comments), excluding helpers that construct fixtures, the demo, and
+tests. It is written in Jihoo and does not invoke Lean at runtime. The
+homogeneous filler is a new primitive, not a theorem derived from earlier
+path rules. This prototype does not implement PathP, transport, arbitrary
+face formulas, univalence, or complete conversion. The tests do not prove
+the checker's soundness. The verified kernel and its proof gate are unchanged.
