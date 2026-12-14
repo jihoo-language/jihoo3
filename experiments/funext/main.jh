@@ -1,0 +1,357 @@
+// Experimental, explicit core. No axiom or rule named funext.
+#[derive(Eq)]
+enum Node {
+    Var(i64), Universe(i64), Dim, End(bool),
+    Pi(i64, i64), Lam(i64), App(i64, i64),
+    Path(i64, i64, i64), Line(i64), At(i64, i64),
+}
+
+enum Change { Lift(i64), Substitute(i64) }
+
+struct Core { nodes: Vec(Node), fuel: i64 }
+
+fn core() -> Core { Core { nodes: Vec(Node).new(), fuel: 20000 } }
+
+fn add(inout c: Core, node: Node) -> i64 {
+    let id = c.nodes.len()
+    c.nodes.push(node)
+    id
+}
+
+fn step(inout c: Core) -> Result((), str) {
+    if c.fuel <= 0 { return Err("resource limit") }
+    c.fuel -= 1
+    Ok(())
+}
+
+// One de Bruijn stack for term and dimension binders. A context entry is
+// stored in the prefix preceding it; lookups lift it into the current scope.
+fn enter(ctx: Vec(i64), ty: i64) -> Vec(i64) {
+    var next = ctx.clone()
+    next.push(ty)
+    next
+}
+
+fn lift(inout c: Core, t: i64, by: i64) -> Result(i64, str) {
+    if by == 0 { return Ok(t) }
+    rewrite(&c, t, 0, Change.Lift(by))
+}
+
+fn subst(inout c: Core, t: i64, with: i64) -> Result(i64, str) {
+    rewrite(&c, t, 0, Change.Substitute(with))
+}
+
+fn rewrite(inout c: Core, t: i64, depth: i64, change: Change) -> Result(i64, str) {
+    step(&c)?
+    let node = c.nodes[t]
+    let revised = match node {
+        Node.Var(k) => {
+            if k < depth { return Ok(t) }
+            match change {
+                Change.Lift(n) => Node.Var(k + n),
+                Change.Substitute(value) => {
+                    if k == depth { return lift(&c, value, depth) }
+                    Node.Var(k - 1)
+                },
+            }
+        },
+        Node.Pi(a, b) => Node.Pi(rewrite(&c, a, depth, change)?, rewrite(&c, b, depth +
+            1, change)?),
+        Node.Lam(body) => Node.Lam(rewrite(&c, body, depth + 1, change)?),
+        Node.Line(body) => Node.Line(rewrite(&c, body, depth + 1, change)?),
+        Node.App(f, x) => Node.App(rewrite(&c, f, depth, change)?, rewrite(&c, x, depth, change)?),
+        Node.At(p, i) => Node.At(rewrite(&c, p, depth, change)?, rewrite(&c, i, depth, change)?),
+        Node.Path(a, l, r) => Node.Path(
+            rewrite(&c, a, depth, change)?,
+            rewrite(&c, l, depth, change)?,
+            rewrite(&c, r, depth, change)?
+        ),
+        _ => return Ok(t),
+    }
+    Ok(add(&c, revised))
+}
+
+fn whnf(inout c: Core, ctx: Vec(i64), t: i64) -> Result(i64, str) {
+    step(&c)?
+    let node = c.nodes[t]
+    match node {
+        Node.App(f, x) => {
+            let nf = whnf(&c, ctx, f)?
+            let head = c.nodes[nf]
+            match head {
+                Node.Lam(body) => {
+                    let next = subst(&c, body, x)?
+                    whnf(&c, ctx, next)
+                },
+                _ => if nf == f { Ok(t) } else { Ok(add(&c, Node.App(nf, x))) },
+            }
+        },
+        Node.At(p, i) => {
+            let np = whnf(&c, ctx, p)?
+            let head = c.nodes[np]
+            let dim = c.nodes[i]
+            match head {
+                Node.Line(body) => {
+                    let next = subst(&c, body, i)?
+                    whnf(&c, ctx, next)
+                },
+                _ => match dim {
+                    Node.End(right) => {
+                        let ty = infer(&c, ctx, np)?
+                        let normal_ty = whnf(&c, ctx, ty)?
+                        let Node.Path(_, l, r) = c.nodes[normal_ty] else {
+                            return Err("endpoint of a non-path")
+                        }
+                        whnf(&c, ctx, if right { r } else { l })
+                    },
+                    _ => if np == p { Ok(t) } else { Ok(add(&c, Node.At(np, i))) },
+                },
+            }
+        },
+        _ => Ok(t),
+    }
+}
+
+fn universe(inout c: Core, ctx: Vec(i64), ty: i64) -> Result(i64, str) {
+    let inferred = infer(&c, ctx, ty)?
+    let normal = whnf(&c, ctx, inferred)?
+    let Node.Universe(n) = c.nodes[normal] else { return Err("expected a type") }
+    Ok(n)
+}
+
+fn infer(inout c: Core, ctx: Vec(i64), t: i64) -> Result(i64, str) {
+    step(&c)?
+    let node = c.nodes[t]
+    match node {
+        Node.Var(k) => {
+            if k < 0 || k >= ctx.len() { return Err("unbound variable") }
+            lift(&c, ctx[ctx.len() - 1 - k], k + 1)
+        },
+        Node.Universe(n) => {
+            if n < 0 || n >= 16 { return Err("universe outside this experiment") }
+            Ok(add(&c, Node.Universe(n + 1)))
+        },
+        Node.End(_) => Ok(add(&c, Node.Dim)),
+        Node.Pi(a, b) => {
+            let ua = universe(&c, ctx, a)?
+            let inner = enter(ctx, a)
+            let ub = universe(&c, inner, b)?
+            Ok(add(&c, Node.Universe(if ua > ub { ua } else { ub })))
+        },
+        Node.Path(a, l, r) => {
+            let u = universe(&c, ctx, a)?
+            check(&c, ctx, l, a)?
+            check(&c, ctx, r, a)?
+            Ok(add(&c, Node.Universe(u)))
+        },
+        Node.App(f, x) => {
+            let tf = infer(&c, ctx, f)?
+            let normal = whnf(&c, ctx, tf)?
+            let Node.Pi(a, b) = c.nodes[normal] else {
+                return Err("application expects a function")
+            }
+            check(&c, ctx, x, a)?
+            subst(&c, b, x)
+        },
+        Node.At(p, i) => {
+            let ti = infer(&c, ctx, i)?
+            if c.nodes[ti] != Node.Dim { return Err("path application expects a dimension") }
+            let tp = infer(&c, ctx, p)?
+            let normal = whnf(&c, ctx, tp)?
+            let Node.Path(a, _, _) = c.nodes[normal] else {
+                return Err("path application expects a path")
+            }
+            Ok(a)
+        },
+        _ => Err("this term needs an expected type"),
+    }
+}
+
+// Check conversion only on well-typed expressions. This is deliberately
+// partial: no general normalization under unannotated lambdas.
+fn equal(inout c: Core, ctx: Vec(i64), t: i64, u: i64) -> Result(bool, str) {
+    if t == u { return Ok(true) }
+    step(&c)?
+    let a = whnf(&c, ctx, t)?
+    let b = whnf(&c, ctx, u)?
+    let x = c.nodes[a]
+    let y = c.nodes[b]
+    if x == y { return Ok(true) }
+    match (x, y) {
+        (Node.App(f, arg), Node.App(g, other)) => Ok(
+            equal(&c, ctx, f, g)? && equal(&c, ctx, arg, other)?
+        ),
+        (Node.At(p, i), Node.At(q, j)) => Ok(equal(&c, ctx, p, q)? && equal(&c, ctx, i, j)?),
+        (Node.Pi(d, cod), Node.Pi(e, other)) => {
+            if !equal(&c, ctx, d, e)? { return Ok(false) }
+            let inner = enter(ctx, d)
+            equal(&c, inner, cod, other)
+        },
+        (Node.Path(ty, l, r), Node.Path(other, m, n)) => {
+            Ok(equal(&c, ctx, ty, other)? && at_type(&c, ctx, l, m, ty)? && at_type(
+                &c,
+                ctx,
+                r,
+                n,
+                ty
+            )?)
+        },
+        _ => Ok(false),
+    }
+}
+
+fn at_type(inout c: Core, ctx: Vec(i64), t: i64, u: i64, ty: i64) -> Result(bool, str) {
+    step(&c)?
+    let normal = whnf(&c, ctx, ty)?
+    let head = c.nodes[normal]
+    match head {
+        Node.Pi(domain, codomain) => {
+            // Judgmental Pi-eta: compare both terms applied to a fresh x.
+            let lt = lift(&c, t, 1)?
+            let lu = lift(&c, u, 1)?
+            let x = add(&c, Node.Var(0))
+            let lhs = add(&c, Node.App(lt, x))
+            let rhs = add(&c, Node.App(lu, x))
+            let inner = enter(ctx, domain)
+            at_type(&c, inner, lhs, rhs, codomain)
+        },
+        _ => equal(&c, ctx, t, u),
+    }
+}
+
+fn check(inout c: Core, ctx: Vec(i64), t: i64, expected: i64) -> Result((), str) {
+    step(&c)?
+    let normalized = whnf(&c, ctx, expected)?
+    let ty = c.nodes[normalized]
+    let node = c.nodes[t]
+    match (node, ty) {
+        (Node.Lam(body), Node.Pi(domain, codomain)) => {
+            let inner = enter(ctx, domain)
+            check(&c, inner, body, codomain)
+        },
+        (Node.Line(body), Node.Path(carrier, left, right)) => {
+            let dim_ty = add(&c, Node.Dim)
+            let inner = enter(ctx, dim_ty)
+            let extended = lift(&c, carrier, 1)?
+            check(&c, inner, body, extended)?
+            let zero = add(&c, Node.End(false))
+            let one = add(&c, Node.End(true))
+            let start = subst(&c, body, zero)?
+            let finish = subst(&c, body, one)?
+            if !at_type(&c, ctx, start, left, carrier)? { return Err("path endpoint 0 mismatch") }
+            if !at_type(&c, ctx, finish, right, carrier)? { return Err("path endpoint 1 mismatch") }
+            Ok(())
+        },
+        _ => {
+            let inferred = infer(&c, ctx, t)?
+            if equal(&c, ctx, inferred, expected)? { Ok(()) } else { Err("type mismatch") }
+        },
+    }
+}
+
+fn v(inout c: Core, index: i64) -> i64 { add(&c, Node.Var(index)) }
+
+fn app(inout c: Core, f: i64, x: i64) -> i64 { add(&c, Node.App(f, x)) }
+
+fn goal(inout c: Core) -> i64 {
+    // (A : U0) (B : A -> U0) (f g : (x : A) -> B x)
+    // (h : (x : A) -> Path (B x) (f x) (g x))
+    // -> Path ((x : A) -> B x) f g
+    let u = add(&c, Node.Universe(0))
+    let v0 = v(&c, 0)
+    let v1 = v(&c, 1)
+    let v2 = v(&c, 2)
+    let v3 = v(&c, 3)
+    let v4 = v(&c, 4)
+    let family = add(&c, Node.Pi(v0, u))
+    let b1 = app(&c, v1, v0)
+    let b2 = app(&c, v2, v0)
+    let b3 = app(&c, v3, v0)
+    let b4 = app(&c, v4, v0)
+    let ft = add(&c, Node.Pi(v1, b1))
+    let gt = add(&c, Node.Pi(v2, b2))
+    let point = add(&c, Node.Path(b3, b2, b1))
+    let ht = add(&c, Node.Pi(v3, point))
+    let result_carrier = add(&c, Node.Pi(v4, b4))
+    let result = add(&c, Node.Path(result_carrier, v2, v1))
+    let under_g = add(&c, Node.Pi(ht, result))
+    let under_f = add(&c, Node.Pi(gt, under_g))
+    let under_b = add(&c, Node.Pi(ft, under_f))
+    let under_a = add(&c, Node.Pi(family, under_b))
+    add(&c, Node.Pi(u, under_a))
+}
+
+fn example(inout c: Core, mode: i64) -> i64 {
+    // In the body of lambda A B f g h; line i; lambda x: x=0, i=1, h=2.
+    let x = v(&c, 0)
+    let h = v(&c, 2)
+    let hx = app(&c, h, x)
+    let dimension = match mode {
+        1 => add(&c, Node.End(false)),
+        2 => x,
+        3 => v(&c, 99),
+        4 => add(&c, Node.End(true)),
+        _ => v(&c, 1),
+    }
+    let value = add(&c, Node.At(hx, dimension))
+    let fun = add(&c, Node.Lam(value))
+    var proof = add(&c, Node.Line(fun))
+    for _ in 0..5 { proof = add(&c, Node.Lam(proof)) }
+    proof
+}
+
+fn demo(mode: i64) -> Result((), str) {
+    var c = core()
+    let theorem = goal(&c)
+    let witness = example(&c, mode)
+    let empty = Vec(i64).new()
+    let _ = universe(&c, empty, theorem)?
+    check(&c, empty, witness, theorem)
+}
+
+fn main() {
+    demo(0).unwrap()
+    println("ACCEPT: closed dependent function extensionality (homogeneous Path)")
+    println("witness: lambda A B f g h -> line i -> lambda x -> (h x) @ i")
+    let Err(msg0) = demo(4) else { panic("accepted a wrong left endpoint") }
+    let Err(msg1) = demo(1) else { panic("accepted a wrong right endpoint") }
+    println(msg0)
+    println(msg1)
+}
+
+#[test]
+fn accepts_closed_dependent_funext() {
+    assert(demo(0).is_ok(), "funext witness rejected")
+}
+
+#[test]
+fn rejects_each_wrong_endpoint() {
+    let Err(right) = demo(1) else { panic("accepted a constant zero witness") }
+    let Err(left) = demo(4) else { panic("accepted a constant one witness") }
+    assert(left == "path endpoint 0 mismatch", "did not catch the left boundary")
+    assert(right == "path endpoint 1 mismatch", "did not catch the right boundary")
+}
+
+#[test]
+fn keeps_term_and_dimension_binders_distinct() {
+    let Err(wrong) = demo(2) else { panic("used a term variable as a dimension") }
+    let Err(free) = demo(3) else { panic("accepted a free index") }
+    assert(wrong == "path application expects a dimension", "wrong namespace diagnostic")
+    assert(free == "unbound variable", "wrong scope diagnostic")
+}
+
+#[test]
+fn substitution_does_not_capture_an_open_argument() {
+    var c = core()
+    // (lambda x. lambda y. x) a in a context containing a.
+    let body = v(&c, 1)
+    let under_y = add(&c, Node.Lam(body))
+    let under_x = add(&c, Node.Lam(under_y))
+    let a = v(&c, 0)
+    let example = app(&c, under_x, a)
+    let ty = add(&c, Node.Universe(0))
+    let ctx = enter(Vec(i64).new(), ty)
+    let normal = whnf(&c, ctx, example).unwrap()
+    let Node.Lam(result) = c.nodes[normal] else { panic("lost the inner binder") }
+    assert(c.nodes[result] == Node.Var(1), "captured a under the inner binder")
+}
